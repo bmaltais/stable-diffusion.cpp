@@ -10,6 +10,7 @@
 #include <sstream>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 #include "common/log.h"
 #include "common/media_io.h"
@@ -25,16 +26,22 @@ class JobCancellationMonitor {
 public:
     // The caller holds sd_ctx_mutex until this monitor has joined, keeping the
     // context alive and preventing cancellation from reaching another request.
-    JobCancellationMonitor(sd_ctx_t* ctx, const AsyncGenerationJob& job)
-        : thread_([this, ctx, &job]() {
+    template <typename Cancel>
+    JobCancellationMonitor(const AsyncGenerationJob& job, Cancel cancel)
+        : thread_([this, &job, cancel = std::move(cancel)]() {
               std::unique_lock<std::mutex> lock(mutex_);
               while (!done_) {
                   if (job.cancel_requested.load()) {
-                      // Each generation pass resets the library flag, including ADetailer.
-                      sd_cancel_generation(ctx, SD_CANCEL_ALL);
+                      cancel();
                   }
                   cv_.wait_for(lock, std::chrono::milliseconds(10), [this]() { return done_; });
               }
+          }) {}
+
+    JobCancellationMonitor(sd_ctx_t* ctx, const AsyncGenerationJob& job)
+        : JobCancellationMonitor(job, [ctx]() {
+              // Each generation pass resets the library flag, including ADetailer.
+              sd_cancel_generation(ctx, SD_CANCEL_ALL);
           }) {}
 
     ~JobCancellationMonitor() {
@@ -119,22 +126,25 @@ static void finish_job_progress(AsyncGenerationJob& job) {
     job.progress.finished = std::chrono::steady_clock::now();
 }
 
+static void job_progress_callback(const sd_generation_progress_t* progress, void* data) noexcept {
+    try {
+        auto& job = *static_cast<AsyncGenerationJob*>(data);
+        update_job_progress(job, progress->stage, progress->detail,
+                            progress->sample_pass, progress->completed, progress->total, progress->unit);
+    } catch (...) {
+        // Progress callbacks must not unwind into the generation context.
+    }
+}
+
 class JobCallbacksGuard {
     sd_ctx_t* ctx_;
-    AsyncGenerationJob& job_;
-
-    static void progress_callback(const sd_generation_progress_t* progress, void* data) {
-        auto& guard = *static_cast<JobCallbacksGuard*>(data);
-        update_job_progress(guard.job_, progress->stage, progress->detail,
-                            progress->sample_pass, progress->completed, progress->total, progress->unit);
-    }
 
 public:
     JobCallbacksGuard(sd_ctx_t* ctx, AsyncGenerationJob& job)
-        : ctx_(ctx), job_(job) {
+        : ctx_(ctx) {
         clear_preview_callback();
         set_preview_callback(job);
-        sd_set_generation_progress_callback(ctx_, progress_callback, this);
+        sd_set_generation_progress_callback(ctx_, job_progress_callback, &job);
     }
 
     ~JobCallbacksGuard() {
@@ -144,6 +154,24 @@ public:
 
     JobCallbacksGuard(const JobCallbacksGuard&)            = delete;
     JobCallbacksGuard& operator=(const JobCallbacksGuard&) = delete;
+};
+
+class DglJobProgressGuard {
+    sd_dgl_ctx_t* ctx_;
+
+public:
+    DglJobProgressGuard(sd_dgl_ctx_t* ctx, AsyncGenerationJob& job) : ctx_(ctx) {
+        if (sd_dgl_ctx_set_progress_callback(ctx_, job_progress_callback, &job) != SD_STATUS_OK)
+            throw std::runtime_error(sd_dgl_error());
+    }
+
+    ~DglJobProgressGuard() {
+        if (sd_dgl_ctx_set_progress_callback(ctx_, nullptr, nullptr) != SD_STATUS_OK)
+            LOG_WARN("could not clear DGL job progress callback: %s", sd_dgl_error());
+    }
+
+    DglJobProgressGuard(const DglJobProgressGuard&)            = delete;
+    DglJobProgressGuard& operator=(const DglJobProgressGuard&) = delete;
 };
 
 const char* async_job_kind_name(AsyncJobKind kind) {
@@ -233,6 +261,7 @@ bool cancel_queued_job(AsyncJobManager& manager, AsyncGenerationJob& job) {
     manager.queue.erase(new_end, manager.queue.end());
     job.model.reset();
     job.request_body = nullptr;
+    job.dgl_source.clear();
     job.cancel_requested.store(true);
     job.status       = AsyncJobStatus::Cancelled;
     job.completed_at = unix_timestamp_now_ms();
@@ -495,7 +524,7 @@ bool execute_vid_gen_job(ServerRuntime& runtime,
     return true;
 }
 
-int64_t dgl_image_frame_count(const sd_tensor_t* tensor) {
+static int64_t dgl_image_frame_count(const sd_tensor_t* tensor) {
     if (!tensor || sd_tensor_type(tensor) != SD_TENSOR_U8)
         return 0;
     const auto rank = sd_tensor_rank(tensor);
@@ -594,6 +623,23 @@ static json describe_dgl_result(const sd_dgl_result_t* result) {
 namespace {
     namespace fs = std::filesystem;
 
+    bool has_resolved_model_parent(const fs::path& path) {
+        std::error_code error;
+        for (auto part = path; !part.empty(); part = part.parent_path()) {
+            const auto status = fs::symlink_status(part, error);
+            if (status.type() != fs::file_type::not_found) {
+                if (error || !fs::is_directory(status))
+                    return false;
+                // A dangling link or junction must not be treated as a missing dependency.
+                const auto canonical = fs::canonical(part, error);
+                return !error && model_path_key(canonical) == model_path_key(part);
+            }
+            if (part == part.root_path())
+                break;
+        }
+        return false;
+    }
+
     bool allowed_dgl_path(const char* path, sd_dgl_file_access_t access, void* userdata) try {
         const auto& policy = *static_cast<const ServerFileAccess*>(userdata);
         std::error_code error;
@@ -647,31 +693,41 @@ namespace {
         const bool readable = !error && (fs::is_regular_file(status) || fs::is_directory(status));
         if (access == SD_DGL_FILE_READ)
             return readable;
-        const auto key = model_path_key(resolved);
-        if (readable || status.type() == fs::file_type::not_found) {
-            if (policy.configured_files.count(key))
-                return true;
-            if (std::any_of(policy.model_bundles.begin(), policy.model_bundles.end(), [&](const fs::path& root) { return model_path_inside(root, resolved); }))
-                return true;
-        }
-        return readable && std::any_of(policy.models.begin(), policy.models.end(), [&](const ModelRoot& root) {
-                   return model_path_key(root.path) == key || model_path_inside(root.path, resolved);
-               });
+        if (!readable && status.type() != fs::file_type::not_found)
+            return false;
+
+        const auto key     = model_path_key(resolved);
+        const bool allowed = policy.configured_files.count(key) ||
+                             std::any_of(policy.model_bundles.begin(), policy.model_bundles.end(), [&](const fs::path& root) {
+                                 return model_path_inside(root, resolved);
+                             }) ||
+                             std::any_of(policy.models.begin(), policy.models.end(), [&](const ModelRoot& root) {
+                                 return model_path_key(root.path) == key || model_path_inside(root.path, resolved);
+                             });
+        return allowed && (readable || has_resolved_model_parent(resolved));
     } catch (const std::exception&) {
         return false;
     }
 }
 
 void configure_server_file_access(ServerModels& models, const SDSvrParams& params, const SDContextParams& config) {
-    auto& policy                 = models.file_access;
-    policy                       = {get_model_roots(params), fs::weakly_canonical(fs::current_path()) / "output", {}, {}};
-    models.workspace_file_access = policy;
+    auto& policy = models.file_access;
+    fs::path output_root =
+        params.output_dir.empty()
+            ? fs::weakly_canonical(fs::current_path()) / "output"
+            : fs::weakly_canonical(fs::absolute(fs::u8path(params.output_dir)));
+    if (output_root.has_relative_path() && !output_root.has_filename())
+        output_root = output_root.parent_path();
+    policy                       = {get_model_roots(params), output_root, {}, {}};
     for (const auto* directory : {&config.lora_model_dir, &config.hires_upscalers_dir})
         if (!directory->empty())
             policy.models.push_back(make_model_root(fs::u8path(*directory), false));
     for (const auto& entry : config.embedding_map)
         policy.configured_files.insert(model_path_key(fs::weakly_canonical(fs::absolute(fs::u8path(entry.second)))));
     add_startup_model_sources(policy, config);
+    // The DGL context gets a copy of the policy: take the snapshot after the
+    // enrichment, or graphs cannot read from --lora-model-dir / --hires-upscalers-dir.
+    models.workspace_file_access = policy;
 
     if (sd_ctx_set_file_access_callback(models.context.get(), allowed_dgl_path, &policy) != SD_STATUS_OK)
         throw std::runtime_error(sd_get_last_error());
@@ -679,28 +735,35 @@ void configure_server_file_access(ServerModels& models, const SDSvrParams& param
         throw std::runtime_error(sd_get_last_error());
 }
 
-static bool execute_dgl_job(ServerRuntime& runtime,
-                            AsyncGenerationJob& job,
-                            std::shared_ptr<sd_dgl_result_t>& result,
-                            json& result_info,
-                            std::string& error_message) {
+static sd_status_t execute_dgl_job(ServerRuntime& runtime,
+                                   AsyncGenerationJob& job,
+                                   json& result_info,
+                                   std::string& error_message) {
     try {
         auto source                 = std::move(job.dgl_source);
         sd_dgl_result_t* raw_result = nullptr;
         {
             std::lock_guard<std::mutex> lock(*runtime.sd_ctx_mutex);
+            if (job.cancel_requested.load())
+                return SD_STATUS_CANCELLED;
+            auto* ctx = sd_ctx_get_dgl_ctx(runtime.sd_ctx);
+            DglJobProgressGuard progress(ctx, job);
+            JobCancellationMonitor cancellation(job, [ctx]() {
+                sd_dgl_ctx_cancel(ctx);
+            });
             update_job_progress(job, "executing", "dgl");
-            if (sd_dgl_run(sd_ctx_get_dgl_ctx(runtime.sd_ctx), source.c_str(), nullptr, 0, &raw_result) != SD_STATUS_OK) {
+            const auto status = sd_dgl_run(ctx, source.c_str(), nullptr, 0, &raw_result);
+            if (status != SD_STATUS_OK) {
                 error_message = sd_dgl_error();
-                return false;
+                return status;
             }
         }
-        result.reset(raw_result, sd_dgl_result_free);
+        std::unique_ptr<sd_dgl_result_t, decltype(&sd_dgl_result_free)> result(raw_result, sd_dgl_result_free);
         result_info = describe_dgl_result(result.get());
-        return true;
+        return SD_STATUS_OK;
     } catch (const std::exception& error) {
         error_message = error.what();
-        return false;
+        return SD_STATUS_GENERATION_FAILED;
     }
 }
 
@@ -782,10 +845,10 @@ void async_job_worker(ServerRuntime& runtime) {
         std::string output_media_mime_type;
         int output_frame_count = 0;
         int output_fps         = 0;
-        std::shared_ptr<sd_dgl_result_t> dgl_result;
         json dgl_result_info;
         std::string error_message;
-        bool ok = false;
+        const char* error_code = "generation_failed";
+        bool ok                = false;
 
         if (job->kind == AsyncJobKind::ImgGen) {
             ok = execute_img_gen_job(runtime, *job, output_images, output_info, error_message);
@@ -799,7 +862,11 @@ void async_job_worker(ServerRuntime& runtime) {
                                      output_info,
                                      error_message);
         } else if (job->kind == AsyncJobKind::Dgl) {
-            ok = execute_dgl_job(runtime, *job, dgl_result, dgl_result_info, error_message);
+            const auto status = execute_dgl_job(runtime, *job, dgl_result_info, error_message);
+            ok                = status == SD_STATUS_OK;
+            if (status == SD_STATUS_OUT_OF_MEMORY) {
+                error_code = "out_of_memory";
+            }
         } else {
             error_message = "unsupported job kind";
         }
@@ -826,13 +893,12 @@ void async_job_worker(ServerRuntime& runtime) {
                 job->result_media_mime_type = std::move(output_media_mime_type);
                 job->result_frame_count     = output_frame_count;
                 job->result_fps             = output_fps;
-                job->dgl_result             = std::move(dgl_result);
                 job->dgl_result_info        = std::move(dgl_result_info);
                 job->error_code.clear();
                 job->error_message.clear();
             } else {
                 job->status        = AsyncJobStatus::Failed;
-                job->error_code    = "generation_failed";
+                job->error_code    = error_code;
                 job->error_message = error_message.empty() ? "unknown generation error" : error_message;
                 job->result_images_b64.clear();
                 job->result_generation_info = nullptr;

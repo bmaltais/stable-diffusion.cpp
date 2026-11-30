@@ -409,8 +409,10 @@ namespace sd::dgl::models {
                 z_image_controls.push_back(binding->model->z_image_input(*binding, input));
             params.extra = ZImageDiffusionExtra{nullptr, 1.f, &z_image_controls};
         }
+        diffusion_model->clear_device_memory_error();
         auto result = diffusion_model->compute(n_threads, params);
-        // Name why the model did not run, not the empty shape it left behind.
+        // Name why the model did not run, not the empty shape it left behind (the thread's sd::ComputeFailure
+        // holds upstream's device memory error too, and more: the failing segment, a LoRA being applied).
         if (result.empty())
             throw_compute_failure("diffusion model compute failed");
         if (result.shape() != shape) {
