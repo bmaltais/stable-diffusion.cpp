@@ -213,3 +213,7 @@ Small references are enlarged and dimensions are rounded to multiples of 32.
 - Start at 1024 × 1024. Larger canvases and more references increase memory use.
 - Use quantized weights, `--offload-to-cpu`, and `--vae-tiling` to reduce GPU
   memory requirements.
+- At a CFG other than 1, an empty negative prompt is the positive prompt's
+  conditioning set to zero, as ComfyUI's MiniMax-H3-Image templates do with
+  `ConditioningZeroOut`; the text encoder does not run for it. At CFG 1 the
+  negative prompt is not used.

@@ -2249,6 +2249,20 @@ struct LLMEmbedder : public Conditioner {
         return parsed_attention;
     }
 
+    // MiniMax-H3's prompt has no chat template, so an empty one is no tokens, and the LLM cannot run on none.
+    // ComfyUI's MiniMaxH3Tokenizer (comfy/text_encoders/minimax.py) encodes it as one attended pad token.
+    static void keep_one_token(const Tokenizer& tokenizer,
+                               std::vector<int>& tokens,
+                               std::vector<float>& weights,
+                               std::vector<float>& mask) {
+        if (!tokens.empty()) {
+            return;
+        }
+        tokens.push_back(tokenizer.PAD_TOKEN_ID);
+        weights.push_back(1.f);
+        mask.push_back(1.f);
+    }
+
     std::tuple<std::vector<int>, std::vector<float>, std::vector<float>> tokenize(std::string text,
                                                                                   const std::pair<int, int>& attn_range,
                                                                                   size_t min_length                                                  = 0,
@@ -2313,6 +2327,9 @@ struct LLMEmbedder : public Conditioner {
         }
         std::vector<float> mask;
         tokenizer->pad_tokens(tokens, &weights, &mask, min_length, max_length);
+        if (sd_version_is_minimax_h3(version)) {
+            keep_one_token(*tokenizer, tokens, weights, mask);
+        }
 
         // Keep masks and weights in expanded coordinates, but only look up one token per image.
         for (auto it = image_embeds.rbegin(); it != image_embeds.rend(); ++it) {

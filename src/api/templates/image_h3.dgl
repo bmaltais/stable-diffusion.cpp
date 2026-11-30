@@ -46,7 +46,11 @@ fn main({{inputs}}) {
 {% endif %}
     positive_text = encode_prompt(text, prompt, width = width, height = height{{prompt_options}})
 {% if flags.encode_negative %}
+{% if flags.h3_zero_negative %}
+    negative_text = zero_out(positive_text, fields = ["crossattn"])
+{% else %}
     negative_text = encode_prompt(text, {{negative_prompt_input}}, width = width, height = height{{negative_prompt_options}})
+{% endif %}
 {% else %}
     negative_text = positive_text
 {% endif %}
