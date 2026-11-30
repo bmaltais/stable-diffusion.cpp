@@ -474,7 +474,7 @@ endif()
 
 if (SD_BUILD_TESTS)
     enable_testing()
-    add_subdirectory(tests)
+    add_subdirectory(fugue_tests)
 endif()
 
 
