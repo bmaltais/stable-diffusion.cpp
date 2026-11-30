@@ -78,7 +78,8 @@ There are two ways to apply LoRA: **immediately** and **at_runtime**. You can sp
 
 The default **auto** mode chooses **immediately** for unquantized weights on
 the compute backend without row splitting. It chooses **at_runtime** for
-quantized formats (INT8 tensorwise included), offloaded weights, or row-split
+quantized formats (INT8 tensorwise included), fp8 weights the backend cannot
+write back to, offloaded weights, or row-split
 weights. For scripts, see
 [DGL LoRA combinations](../dgl.md#lora-combinations).
 

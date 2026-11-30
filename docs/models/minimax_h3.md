@@ -12,7 +12,7 @@ Pass the four MiniMax-H3 components separately:
 - `--diffusion-model`: MiniMax-H3 diffusion transformer
 - `--vae`: MiniMax-H3 video VAE
 - `--audio-vae`: MiniMax-H3 audio VAE
-- `--llm`: the MiniMax-H3 Qwen3-VL-32B text encoder, or Qwen3-VL-4B with the P-H3 text connector
+- `--llm`: the MiniMax-H3 Qwen3-VL-32B text encoder, Qwen3-VL-4B with the P-H3 text connector, or Qwen3-VL-4B/8B with the ClipProj projection
 
 For the 32B option, use the MiniMax-H3 variant: Qwen3-VL-32B truncated to 50
 language layers and exported without the final language-model normalization.
@@ -51,10 +51,34 @@ or:
   --embeddings-connectors ../models/text_encoders/p-h3-image_text_connector.safetensors
 ```
 
+or use a plain Qwen3-VL-4B or Qwen3-VL-8B with the
+[ClipProj projection](https://huggingface.co/NicoLab28/ClipProj-MiniMax-H3), a
+small learned matrix that replaces the 32B encoder:
+
+**Windows (PowerShell) arguments**
+
+```text
+--llm ..\models\text_encoders\qwen3vl_4b.gguf `
+  --embeddings-connectors ..\models\text_encoders\mmh3-4b-ClipProj-v3.1.safetensors
+```
+
+**Linux/macOS arguments**
+
+```text
+--llm ../models/text_encoders/qwen3vl_4b.gguf \
+  --embeddings-connectors ../models/text_encoders/mmh3-4b-ClipProj-v3.1.safetensors
+```
+
+The `mmh3-4b-*` matrices expect a Qwen3-VL-4B encoder and the `mmh3-8b-*`
+matrices a Qwen3-VL-8B encoder; match the two. ClipProj is a community proof of
+concept: outputs are close to, not identical to, the 32B encoder. See the
+[model card](https://huggingface.co/NicoLab28/ClipProj-MiniMax-H3) for
+measurements and limitations.
+
 Reference-image and reference-video conditioning needs the matching encoder's
-Qwen3-VL vision tower, including the three DeepStack mergers. If stored
-separately, pass it with `--llm_vision`. Keep using the MiniMax-H3 video and audio
-VAEs with either text encoder.
+Qwen3-VL vision tower; the official 32B encoder includes the three DeepStack mergers.
+If stored separately, pass it with `--llm_vision`. Keep using the MiniMax-H3
+video and audio VAEs with any text encoder.
 
 In DGL, use `load_text_encoder` with `family = "minimax_h3"`. For a separate
 4B connector or vision projector, pass `connectors_path` or `vision_path` to
@@ -76,6 +100,7 @@ are detected from their weights.
 | minimax_h3_fl2va/minimax_h3_ref2va | [Safetensors](https://huggingface.co/Comfy-Org/MiniMax-H3/tree/main/diffusion_models)<br>[GGUF](https://huggingface.co/leejet/MiniMax-H3-GGUF/tree/main) | `--diffusion-model` | Required |
 | qwen3vl_32b_minimax_h3 | [Safetensors](https://huggingface.co/Comfy-Org/MiniMax-H3/tree/main/text_encoders)<br>[GGUF](https://huggingface.co/leejet/MiniMax-H3-GGUF/tree/main) | `--llm` | Use matching text encoder |
 | P-H3-Image text encoder (Qwen3-VL-4B with the text connector) | [Safetensors](https://huggingface.co/PrunaAI/P-H3-Image-Comfy/tree/main/text_encoders) | `--llm` | Use matching text encoder |
+| ClipProj projection (for a plain Qwen3-VL-4B or Qwen3-VL-8B) | [Safetensors](https://huggingface.co/NicoLab28/ClipProj-MiniMax-H3) | `--embeddings-connectors` | Pair with a matching Qwen3-VL-4B/8B `--llm` |
 | vae | [Safetensors](https://huggingface.co/Comfy-Org/MiniMax-H3/tree/main/vae) | `--vae` | Use matching VAE |
 | audio vae | [Safetensors](https://huggingface.co/Comfy-Org/MiniMax-H3/tree/main/vae) | `--audio-vae` | Required |
 
@@ -104,10 +129,12 @@ Select optional components when required by your checkpoint or task.
 | Example | Description |
 | --- | --- |
 | [Text to audio/video](../dgl/minimax_h3/minimax-h3-text-to-av.dgl) | Generate video and its soundtrack together. |
+| [pi-H3 text to audio/video](../dgl/minimax_h3/pi-h3-text-to-av.dgl) | Generate video and its soundtrack in four Euler steps with the native H3 VAEs. |
 | [First/last-frame conditioning](../dgl/minimax_h3/minimax-h3-first-last-frame.dgl) | Guide the video with endpoint images. |
 | [Reference to audio/video](../dgl/minimax_h3/minimax-h3-reference-to-av.dgl) | Use image, video and audio references. |
 | [Interpolated latent hires](../dgl/minimax_h3/minimax-h3-latent-hires.dgl) | Resize the draft latent, then run a second sampling pass. |
 | [Learned latent hires](../dgl/minimax_h3/minimax-h3-learned-hires.dgl) | Use a learned latent upscaler between sampling passes. |
+| [Audio/video continuation](../dgl/minimax_h3/minimax-h3-av-continuation.dgl) | Generate and join two clips with shared audio and video context. |
 
 #### Run a script
 
@@ -130,6 +157,31 @@ Choose another script from the table to run a different task. Add `--check`
 to validate syntax and types without loading weights. See the
 [shared run instructions](../dgl/README.md#run-an-example) for build paths
 and the server's file-access rules.
+
+#### pi-H3 four-step generation
+
+Use a pruned MiniMax-H3 FL2VA transformer such as `minimax_h3_fl2va_pruned-Q4_K_M.gguf`.
+Save the [four-step pi-H3 adapter](https://huggingface.co/Lakonik/pi-H3/tree/main/pi_h3_4step_adapter)
+as `pi_h3_4step_adapter.safetensors` under `models/loras/minimax/` or set
+`adapter_path` in the script. Keep the MiniMax-H3 text encoder and both VAEs.
+The script applies the adapter's full-weight replacements and its LoRA at
+strength `1.0`. It uses the four-step pi-H3 schedule with video shift `12`,
+audio shift `3`, maximum raw sigma `0.96`, and final step size scale `0.6`.
+The adapter with `dwd` in its name requires a separate decoder head.
+
+#### Audio/video continuation
+
+The continuation example saves the finished video as `continuation-joined.avi`
+at 24 fps. It also writes `continuation-part-a.avi`,
+`continuation-part-b.avi` with its overlap removed, and `continuation-part-a.npy`
+with A's latent.
+
+Set `overlap_frames` to the maximum overlap you want. The script rounds down
+to a supported overlap and leaves at least half of B for new content. Set it
+to zero to generate two independent clips and join them.
+
+The video and audio VAEs use the default device. Set `vae_backend` to a device
+reported by `sd-cli --list-devices` to run both decoders on that device.
 
 #### Latent upscaling
 

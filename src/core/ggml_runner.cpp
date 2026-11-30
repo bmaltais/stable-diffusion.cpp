@@ -193,6 +193,7 @@ GGMLRunnerContext GGMLRunner::get_context(ggml_cgraph* graph) {
     runner_ctx.backend               = runtime_backend;
     runner_ctx.flash_attn_enabled    = flash_attn_enabled;
     runner_ctx.sage_attn_enabled     = sage_attn_enabled;
+    runner_ctx.requantize_to_i8      = requantize_to_i8;
     runner_ctx.conv_scale            = conv_scale;
     runner_ctx.linear_scale          = linear_scale;
     runner_ctx.attn_scale            = attn_scale;
@@ -268,6 +269,7 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
                                                      bool no_return,
                                                      const std::function<bool()>& read_outputs) {
     last_compute_status_ = GGML_STATUS_FAILED;
+    clear_device_memory_error();
     // A LoRA merge runs its own graph while this one prepares its weights: only the outermost
     // computation starts a fresh failure reason (sd::ComputeFailure), which stays readable on
     // this thread after a failed compute returns.
@@ -339,6 +341,7 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
         task.read_outputs    = read_outputs;
         auto result          = execution_engine_->execute(execution_session_, task);
         last_compute_status_ = result.status;
+        device_memory_error_ = std::move(result.device_memory_error);
         success              = result.status == GGML_STATUS_SUCCESS;
         if (success) {
             return std::move(result.output);

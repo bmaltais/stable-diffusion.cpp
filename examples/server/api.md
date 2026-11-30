@@ -212,8 +212,9 @@ along with its generation mode and defaults. With no configured model, those
 features are false.
 The UI uses the selected catalog recipe's `effective_features` and component
 selection for requests that specify `model`.
-Known high-noise sampling settings and `moe_boundary` are ignored when no
-high-noise stage is loaded, and `vace_strength` is ignored by non-VACE models.
+High-noise steps and `moe_boundary` apply only when a high-noise stage is loaded.
+The shared scheduler and flow-shift aliases still apply to single-stage models.
+`vace_strength` applies only to VACE models.
 Actual control-frame inputs still require VACE.
 
 These declarations govern the Web UI and advertised capabilities, not API
@@ -768,8 +769,8 @@ Field types:
 the elapsed generation time in seconds, including output encoding and excluding
 queue time.
 
-`progress` is available independently of the preview setting, for both image
-and video jobs. Continue polling until `status` is terminal: a sampling pass
+`progress` is available independently of the preview setting for image, video,
+and local DGL jobs. Continue polling until `status` is terminal: a sampling pass
 can finish before decoding, ADetailer, or output encoding finishes.
 
 | Field | Type | Notes |
@@ -858,6 +859,8 @@ Top-level fields:
 | `loras` | `array<object>` | Available LoRA entries |
 | `upscalers` | `array<object>` | Available highres upscalers, built-in and model-backed |
 | `preview_modes` | `array<string>` | Available preview modes, e.g. `["none", "proj", "tae", "vae"]` |
+| `media_view` | `boolean` | Whether the media view endpoint is enabled |
+| `media_output` | `object`, optional | Configured output directory spellings in `paths` for matching DGL paths in the editor. `case_insensitive` is `true` on Windows. Omitted for the default directory or when media view is disabled. |
 | `limits` | `object` | Shared queue and size limits |
 
 `model`
@@ -982,6 +985,8 @@ LTX and Wan preserve causal state between temporal tiles. Hunyuan Video and TAEH
 
 `vid_gen`-specific default fields:
 
+High-noise defaults are included when the configured model has a high-noise stage.
+
 | Field | Type |
 | --- | --- |
 | `video_frames` | `integer` |
@@ -989,19 +994,9 @@ LTX and Wan preserve causal state between temporal tiles. Hunyuan Video and TAEH
 | `moe_boundary` | `number` |
 | `vace_strength` | `number` |
 | `high_noise_sample_params` | `object` |
-| `high_noise_sample_params.scheduler` | `string` |
-| `high_noise_sample_params.sample_method` | `string` |
-| `high_noise_sample_params.sample_steps` | `integer` |
-| `high_noise_sample_params.eta` | `number \| null` |
-| `high_noise_sample_params.shifted_timestep` | `integer` |
+| `high_noise_sample_params.scheduler` | `string \| null` |
+| `high_noise_sample_params.sample_steps` | `integer \| null` |
 | `high_noise_sample_params.flow_shift` | `number \| null` |
-| `high_noise_sample_params.guidance.txt_cfg` | `number` |
-| `high_noise_sample_params.guidance.img_cfg` | `number \| null` |
-| `high_noise_sample_params.guidance.distilled_guidance` | `number` |
-| `high_noise_sample_params.guidance.slg.layers` | `array<integer>` |
-| `high_noise_sample_params.guidance.slg.layer_start` | `number` |
-| `high_noise_sample_params.guidance.slg.layer_end` | `number` |
-| `high_noise_sample_params.guidance.slg.scale` | `number` |
 
 Fields returned in `features_by_mode.img_gen`:
 
@@ -1071,11 +1066,12 @@ Typical status codes:
 
 #### `POST /sdcpp/v1/jobs/{id}/cancel`
 
-Cancels a queued job immediately, or requests interruption of a generating image or
-video job. A generating job returns `200 OK` with `cancel_requested: true` and
-remains `generating` until execution stops at a cancellation checkpoint. Continue
-polling until its status becomes `cancelled`. Cancelled jobs have no result.
-Repeated cancellation requests are safe; terminal jobs are returned unchanged.
+Cancels a queued image, video, or DGL job immediately, or requests interruption
+if it is already running. No request body is required. A running job returns
+`200 OK` with `cancel_requested: true` and remains `generating` until it reaches
+a cancellation checkpoint. Poll `GET /sdcpp/v1/jobs/{id}` for the final status.
+Cancelled jobs have no result. Repeated cancellation requests are safe and
+return the current status of terminal jobs.
 
 Typical status codes:
 
@@ -1460,40 +1456,17 @@ Example:
     "sample_method": "euler",
     "sample_steps": 28,
     "eta": 1.0,
-    "shifted_timestep": 0,
     "custom_sigmas": [],
     "flow_shift": 0.0,
     "guidance": {
       "txt_cfg": 7.0,
       "img_cfg": 7.0,
-      "distilled_guidance": 3.5,
-      "slg": {
-        "layers": [7, 8, 9],
-        "layer_start": 0.01,
-        "layer_end": 0.2,
-        "scale": 0.0
-      }
+      "distilled_guidance": 3.5
     }
   },
 
   "high_noise_sample_params": {
-    "scheduler": "discrete",
-    "sample_method": "euler",
-    "sample_steps": -1,
-    "eta": 1.0,
-    "shifted_timestep": 0,
-    "flow_shift": 0.0,
-    "guidance": {
-      "txt_cfg": 7.0,
-      "img_cfg": 7.0,
-      "distilled_guidance": 3.5,
-      "slg": {
-        "layers": [7, 8, 9],
-        "layer_start": 0.01,
-        "layer_end": 0.2,
-        "scale": 0.0
-      }
-    }
+    "sample_steps": -1
   },
 
   "lora": [],
@@ -1608,41 +1581,29 @@ Sampling fields:
 | `sample_params.sample_method` | `string` |
 | `sample_params.sample_steps` | `integer` |
 | `sample_params.eta` | `number` |
-| `sample_params.shifted_timestep` | `integer` |
 | `sample_params.custom_sigmas` | `array<number>` |
 | `sample_params.flow_shift` | `number` |
 | `sample_params.guidance.txt_cfg` | `number` |
 | `sample_params.guidance.img_cfg` | `number` |
 | `sample_params.guidance.distilled_guidance` | `number` |
-| `sample_params.guidance.slg.layers` | `array<integer>` |
-| `sample_params.guidance.slg.layer_start` | `number` |
-| `sample_params.guidance.slg.layer_end` | `number` |
-| `sample_params.guidance.slg.scale` | `number` |
 
 High-noise sampling fields:
 
-The two video stages share the scheduler, flow shift and timestep shifting.
-`high_noise_sample_params.scheduler`, `.flow_shift` and `.shifted_timestep`
-are accepted as aliases for those shared settings in video requests. Image
-requests ignore these high-noise fields. Within one video request, a
-corresponding `sample_params` field takes precedence. Request aliases override
-inherited startup and recipe values; `null` clears the inherited shared setting.
+The two native video stages share the scheduler, flow shift, sampler, eta and
+guidance. `high_noise_sample_params.scheduler` and `.flow_shift` are accepted
+as aliases for the shared settings. A corresponding `sample_params` field takes
+precedence. Request aliases override inherited startup and recipe values, and
+`null` clears the inherited shared setting.
+
+The server accepts legacy `high_noise_sample_params.sample_method`, `.eta` and
+`.guidance` fields for compatibility. Set these shared values in `sample_params`.
+Independent stage settings and timestep shifting require an explicit DGL workflow.
 
 | Field | Type |
 | --- | --- |
 | `high_noise_sample_params.scheduler` | `string` |
-| `high_noise_sample_params.sample_method` | `string` |
 | `high_noise_sample_params.sample_steps` | `integer` |
-| `high_noise_sample_params.eta` | `number` |
-| `high_noise_sample_params.shifted_timestep` | `integer` |
 | `high_noise_sample_params.flow_shift` | `number` |
-| `high_noise_sample_params.guidance.txt_cfg` | `number` |
-| `high_noise_sample_params.guidance.img_cfg` | `number` |
-| `high_noise_sample_params.guidance.distilled_guidance` | `number` |
-| `high_noise_sample_params.guidance.slg.layers` | `array<integer>` |
-| `high_noise_sample_params.guidance.slg.layer_start` | `number` |
-| `high_noise_sample_params.guidance.slg.layer_end` | `number` |
-| `high_noise_sample_params.guidance.slg.scale` | `number` |
 
 Other native fields:
 
@@ -1717,10 +1678,7 @@ When omitted, backend defaults apply to these fields:
 - `sample_params.flow_shift`
 - `sample_params.guidance.img_cfg`
 - `high_noise_sample_params.scheduler`
-- `high_noise_sample_params.sample_method`
-- `high_noise_sample_params.eta`
 - `high_noise_sample_params.flow_shift`
-- `high_noise_sample_params.guidance.img_cfg`
 
 `high_noise_sample_params` may also be omitted entirely.
 
@@ -1827,23 +1785,48 @@ Example cancelled job:
 - `429 Too Many Requests` when the job queue is full
 - `500 Internal Server Error` for unexpected server exceptions during submission
 
+## Media view
+
+`GET /sdcpp/v1/view?root=assets&path=reference.png` serves an image or video
+over the configured listener. `root` selects `input` or `assets` in the
+server's working directory, or `output` for the directory selected by
+`--output-dir` (`output/` in the working directory by default). `path` is a
+slash-separated relative path within the selected directory. Supported formats
+are PNG, JPEG, GIF, WebP, WebM, MP4, and AVI. The endpoint supports HTTP byte
+ranges and sends `Cache-Control: no-store`.
+
+The server returns `403` when access is denied or the server was started with
+`--no-media-view`. Unavailable paths, links, and unsupported files return
+`404`.
+
 ## DGL editor API
 
-These endpoints are available to the local, same-origin Web UI. The server uses
-the working directory's ./dgl directory unless --dgl-dir is set.
+These endpoints follow the server's access rules and `--listen-ip`. The server
+uses `./dgl` in the working directory unless `--dgl-dir` is set.
 
 | Method and path | Request or response |
 | --- | --- |
 | GET /sdcpp/v1/dgl/scripts | Returns directory and a list of scripts |
 | GET /sdcpp/v1/dgl/script?name=example.dgl | Returns the script as source |
 | POST /sdcpp/v1/dgl/script | Saves UTF-8 source with the given name. Pass previous_source to update an existing script. A conflict returns HTTP 409. |
-| POST /sdcpp/v1/dgl/jobs | Queues the source string and returns a job ID with HTTP 202 |
-| GET /sdcpp/v1/dgl/jobs/{id} | Returns the job status, error or result with tensor descriptions and inline encoded media |
-| GET /sdcpp/v1/dgl/jobs/{id}/outputs/{index}?frame=0 | Returns a PNG of an image output or a video frame. Output and frame indexes start at zero. |
+| POST /sdcpp/v1/dgl/jobs | Queues the source string and returns a job ID and `poll_url` with HTTP 202 |
+| GET /sdcpp/v1/jobs/{id} | Returns job status and progress, plus any error or result with tensor descriptions and inline encoded media |
+| POST /sdcpp/v1/jobs/{id}/cancel | Cancels a queued job or requests cancellation of a running job |
+
+Failed jobs report `error.code` and `error.message`. When execution reports
+`out_of_memory`, the message includes the memory failure details available
+from the runtime.
 
 Scripts share the component cache and execution settings used for generation.
 Model reads are restricted to the configured model directories. Script writes
-are restricted to output/ in the server's working directory.
+are restricted to `--output-dir`, which defaults to `output/` in the server's
+working directory.
+
+Cancellation returns the current job status with HTTP 200. A queued job
+becomes `cancelled` immediately. A running job sets the `cancel_requested`
+flag. Poll the status endpoint until it reports `cancelled`. Execution stops
+at a DGL cancellation check, so an operation currently running may have to
+finish first. A terminal job returns its current status.
 
 ### Encoded DGL results
 
@@ -1867,9 +1850,7 @@ The name of a root media dict is `result`.
 
 The script encodes media once. After execution releases the generation lock,
 the server converts returned bytes to Base64 once, before publishing
-`completed`. Polling returns the stored result; it does not encode a video,
-convert Base64 again, or require frame requests. The frame endpoint remains
-available for explicit tensor inspection. Native `/sdcpp/v1/vid_gen` is unchanged.
+`completed`. Polling returns the stored metadata and inline Base64 media.
 
 Inline media share a 64 MiB raw-byte budget per job. An item that exceeds the
 remaining budget has no `b64_json`; it instead contains
