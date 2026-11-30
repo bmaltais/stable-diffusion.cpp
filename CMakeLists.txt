@@ -89,7 +89,7 @@ endif()
 #
 
 # general
-#option(SD_BUILD_TESTS                "sd: build tests"    ${SD_STANDALONE})
+option(SD_BUILD_TESTS                "sd: build tests (no model weights, no GPU)" OFF)
 option(SD_BUILD_EXAMPLES             "sd: build examples" ${SD_STANDALONE})
 option(SD_WEBP                       "sd: enable WebP image I/O support" ${SD_WEBP_DEFAULT})
 option(SD_USE_SYSTEM_WEBP            "sd: link against system libwebp" OFF)
@@ -470,6 +470,11 @@ set_target_properties(${SD_LIB} PROPERTIES
 
 if (SD_BUILD_EXAMPLES)
     add_subdirectory(examples)
+endif()
+
+if (SD_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
 endif()
 
 
