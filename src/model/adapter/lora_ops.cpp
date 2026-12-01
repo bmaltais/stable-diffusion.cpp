@@ -195,14 +195,51 @@ ggml_tensor* ggml_ext_merge_lora(GGMLRunnerContext* runner_ctx,
     return updown;
 }
 
+// The LoKr product for a dense w1: (w1 kron w2) h = w2 (H w1^T) = (w2 H) w1^T with H = h as [vq, uq] per row.
+// The mix by w1 goes on the narrower side: each side of it costs two transposes over the whole tensor, and the output of
+// a wide projection is many times its input. Mixing the input also leaves w2's product in the output's order. The scale
+// is folded into w1, so no pass over the output is needed for it. (Fugue #448)
+static ggml_tensor* lokr_linear_dense_w1(ggml_context* ctx,
+                                         ggml_tensor* h,
+                                         ggml_tensor* w1,
+                                         ggml_tensor* w2,
+                                         ggml_tensor* w2a,
+                                         ggml_tensor* w2b,
+                                         float scale) {
+    const int64_t uq = w1->ne[0], up = w1->ne[1];
+    const int64_t vq    = w2 ? w2->ne[0] : w2b->ne[0];
+    const int64_t vp    = w2 ? w2->ne[1] : w2a->ne[1];
+    const int64_t batch = h->ne[1];
+
+    if (w1->type != GGML_TYPE_F32)
+        w1 = ggml_cast(ctx, w1, GGML_TYPE_F32);
+    if (scale != 1.f)
+        w1 = ggml_scale(ctx, w1, scale);
+
+    // [n, uq * batch] -> [n, up * batch]
+    auto mix = [&](ggml_tensor* x, int64_t n) {
+        x = ggml_reshape_3d(ctx, x, n, uq, batch);
+        x = ggml_cont(ctx, ggml_transpose(ctx, x));
+        x = ggml_mul_mat(ctx, w1, ggml_reshape_2d(ctx, x, uq, n * batch));
+        x = ggml_reshape_3d(ctx, x, up, n, batch);
+        return ggml_cont(ctx, ggml_transpose(ctx, x));
+    };
+    auto inner = [&](ggml_tensor* x, int64_t columns) {
+        x = ggml_reshape_2d(ctx, x, vq, columns * batch);
+        return w2 ? ggml_mul_mat(ctx, w2, x) : ggml_mul_mat(ctx, w2a, ggml_mul_mat(ctx, w2b, x));
+    };
+    h = vq <= vp ? inner(mix(h, vq), up) : mix(inner(h, uq), vp);
+    return ggml_reshape_2d(ctx, h, up * vp, batch);
+}
+
 ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
                                    ggml_tensor* h,    // Input: [q, batch] or [W, H, q, batch]
                                    ggml_tensor* w1,   // Outer C (Full rank)
-                                   ggml_tensor* w1a,  // Outer A (Low rank part 1)
-                                   ggml_tensor* w1b,  // Outer B (Low rank part 2)
+                                   ggml_tensor* w1a,  // Outer A (Low rank, output side)
+                                   ggml_tensor* w1b,  // Outer B (Low rank, input side)
                                    ggml_tensor* w2,   // Inner BA (Full rank)
-                                   ggml_tensor* w2a,  // Inner A (Low rank part 1)
-                                   ggml_tensor* w2b,  // Inner B (Low rank part 2)
+                                   ggml_tensor* w2a,  // Inner A (Low rank, output side)
+                                   ggml_tensor* w2b,  // Inner B (Low rank, input side)
                                    bool is_conv,
                                    WeightAdapter::ForwardParams::conv2d_params_t conv_params,
                                    float scale) {
@@ -211,8 +248,9 @@ ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
     GGML_ASSERT((w1 != nullptr || (w1a != nullptr && w1b != nullptr)));
     GGML_ASSERT((w2 != nullptr || (w2a != nullptr && w2b != nullptr)));
 
-    int uq = (w1 != nullptr) ? (int)w1->ne[0] : (int)w1a->ne[0];
-    int up = (w1 != nullptr) ? (int)w1->ne[1] : (int)w1b->ne[1];
+    // A low-rank factor is wa wb: wb reads the input.
+    int uq = (w1 != nullptr) ? (int)w1->ne[0] : (int)w1b->ne[0];
+    int up = (w1 != nullptr) ? (int)w1->ne[1] : (int)w1a->ne[1];
 
     int q_actual = is_conv ? (int)h->ne[2] : (int)h->ne[0];
     int vq       = q_actual / uq;
@@ -222,6 +260,11 @@ ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
     GGML_ASSERT(q_actual == (uq * vq) && "Input dimension mismatch for LoKR split");
 
     ggml_tensor* hb;
+
+    // Vulkan keeps the split batches below.
+    if (!is_conv && w1 != nullptr && !sd_backend_is(backend, "Vulkan")) {
+        return lokr_linear_dense_w1(ctx, h, w1, w2, w2a, w2b, scale);
+    }
 
     if (!is_conv) {
         int batch          = (int)h->ne[1];
@@ -255,7 +298,7 @@ ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
         if (w2 != nullptr) {
             hb = ggml_mul_mat(ctx, w2, h_split);
         } else {
-            hb = ggml_mul_mat(ctx, w2b, ggml_mul_mat(ctx, w2a, h_split));
+            hb = ggml_mul_mat(ctx, w2a, ggml_mul_mat(ctx, w2b, h_split));
         }
 
         if (batch > 1) {
@@ -268,7 +311,7 @@ ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
         if (w1 != nullptr) {
             hc_t = ggml_mul_mat(ctx, w1, hb_t);
         } else {
-            hc_t = ggml_mul_mat(ctx, w1b, ggml_mul_mat(ctx, w1a, hb_t));
+            hc_t = ggml_mul_mat(ctx, w1a, ggml_mul_mat(ctx, w1b, hb_t));
         }
 
         if (batch > 1) {
@@ -354,7 +397,7 @@ ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
             // Would be great to be able to transpose w1 instead to avoid transposing both hb and hc
             hc_t = ggml_mul_mat(ctx, w1, hb_merged_t);
         } else {
-            hc_t = ggml_mul_mat(ctx, w1b, ggml_mul_mat(ctx, w1a, hb_merged_t));
+            hc_t = ggml_mul_mat(ctx, w1a, ggml_mul_mat(ctx, w1b, hb_merged_t));
         }
         ggml_tensor* hc = ggml_transpose(ctx, hc_t);
         // ungroup

@@ -32,11 +32,11 @@ ggml_tensor* ggml_ext_merge_lora(GGMLRunnerContext* runner_ctx,
 ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
                                    ggml_tensor* h,    // Input: [q, batch] or [W, H, q, batch]
                                    ggml_tensor* w1,   // Outer C (Full rank)
-                                   ggml_tensor* w1a,  // Outer A (Low rank part 1)
-                                   ggml_tensor* w1b,  // Outer B (Low rank part 2)
+                                   ggml_tensor* w1a,  // Outer A (Low rank, output side)
+                                   ggml_tensor* w1b,  // Outer B (Low rank, input side)
                                    ggml_tensor* w2,   // Inner BA (Full rank)
-                                   ggml_tensor* w2a,  // Inner A (Low rank part 1)
-                                   ggml_tensor* w2b,  // Inner B (Low rank part 2)
+                                   ggml_tensor* w2a,  // Inner A (Low rank, output side)
+                                   ggml_tensor* w2b,  // Inner B (Low rank, input side)
                                    bool is_conv,
                                    WeightAdapter::ForwardParams::conv2d_params_t conv_params,
                                    float scale);

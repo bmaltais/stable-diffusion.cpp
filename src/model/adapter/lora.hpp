@@ -901,9 +901,11 @@ struct LoraModel : public GGMLRunner {
             }
             scale_value *= multiplier;
 
+            // The scale goes on the down projection's output, rank wide: the up projection's is as wide as the layer.
             ggml_tensor* lx;
             if (!is_conv2d) {
                 lx = ggml_ext_linear(runner_ctx, x, lora_down, nullptr, forward_params.linear.force_prec_f32, forward_params.linear.scale);
+                lx = ggml_ext_scale(runner_ctx, lx, scale_value, true);
                 if (lora_mid) {
                     lx = ggml_ext_linear(runner_ctx, lx, lora_mid, nullptr, forward_params.linear.force_prec_f32, forward_params.linear.scale);
                 }
@@ -923,6 +925,7 @@ struct LoraModel : public GGMLRunner {
                                       forward_params.conv2d.circular_x,
                                       forward_params.conv2d.circular_y,
                                       forward_params.conv2d.scale);
+                lx = ggml_ext_scale(runner_ctx, lx, scale_value, true);
                 if (lora_mid) {
                     lx = ggml_ext_conv_2d(runner_ctx,
                                           lx,
@@ -955,11 +958,10 @@ struct LoraModel : public GGMLRunner {
                                       forward_params.conv2d.scale);
             }
 
-            auto curr_out_diff = ggml_ext_scale(runner_ctx, lx, scale_value, true);
             if (out_diff == nullptr) {
-                out_diff = curr_out_diff;
+                out_diff = lx;
             } else {
-                out_diff = ggml_concat(ctx, out_diff, curr_out_diff, is_conv2d ? 2 : 0);
+                out_diff = ggml_concat(ctx, out_diff, lx, is_conv2d ? 2 : 0);
             }
 
             used_tensors.push_back(lora_up_name);
