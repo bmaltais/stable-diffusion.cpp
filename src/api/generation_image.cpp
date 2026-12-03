@@ -69,8 +69,8 @@ namespace sd::api {
     };
 
     static Krea2Fit krea2_fit(int iw, int ih, int pw, int ph) {
-        const auto round_half_even = [](double value) { return int(std::nearbyint(value)); };
-        const double sc     = std::min(double(ph) / ih, double(pw) / iw);
+        const auto round_half_even      = [](double value) { return int(std::nearbyint(value)); };
+        const double sc                 = std::min(double(ph) / ih, double(pw) / iw);
         constexpr double kCropTolerance = 0.08;
         Krea2Fit fit{};
         if (ih * sc >= ph * (1 - kCropTolerance) && iw * sc >= pw * (1 - kCropTolerance)) {
@@ -98,6 +98,13 @@ namespace sd::api {
         const int target_width = request.values.at("width"), target_height = request.values.at("height");
         const int factor = sd_version_is_qwen_image(version) ? 32 : 16;
         bool crop_only   = false;
+        if (version == VERSION_MING_IMAGE) {
+            // The target's size with antialiased bilinear, as the vendor processor resizes its references.
+            LOG_INFO("reference %zu: %dx%d -> %dx%d before the VAE", index, width, height, target_width, target_height);
+            const auto pixels = name + "_pixels";
+            request.fields["references"] += request.render("image_reference", {{"name", name}, {"channels", request.definition.geometry.image_channels}, {"width", target_width}, {"height", target_height}, {"fit_crop", true}, {"center_crop", false}, {"crop_only", false}, {"resize_width", target_width}, {"resize_height", target_height}, {"crop_x", 0}, {"crop_y", 0}, {"crop_width", width}, {"crop_height", height}, {"mode", literal("bilinear")}, {"encode", encode}, {"augment", false}, {"latent", "reference_latent_" + std::to_string(index)}});
+            return pixels;
+        }
         if (krea2_edit_layout(version, request.image.fugue.krea2_edit_format)) {
             const auto fit    = krea2_fit(width, height, target_width, target_height);
             const auto pixels = name + "_pixels";
@@ -164,8 +171,8 @@ namespace sd::api {
         const auto refs    = bound_tensors(request.options, "ref_images");
         if (refs.empty() && !sd_version_is_unet_edit(version))
             return;
-        const bool moss_edit  = version == VERSION_MOSS_IMAGE;
-        const bool qwen_edit  = sd_version_is_qwen_image(version) && version != VERSION_QWEN_IMAGE_LAYERED;
+        const bool moss_edit   = version == VERSION_MOSS_IMAGE;
+        const bool qwen_edit   = sd_version_is_qwen_image(version) && version != VERSION_QWEN_IMAGE_LAYERED;
         const bool moss_layout = moss_edit && moss_image_edit_layout(request.image.fugue.moss_edit_format);
         const bool has_vision  = (moss_edit || qwen_edit) && !moss_layout && prompt_has_vision(request);
         const bool krea2_edit  = krea2_edit_layout(version, request.image.fugue.krea2_edit_format);
@@ -187,8 +194,8 @@ namespace sd::api {
                 const int limit = request.image.fugue.krea2_grounding_px;
                 const int w = int(sd_tensor_dim(refs[i], 1)), h = int(sd_tensor_dim(refs[i], 2));
                 if (limit > 0 && std::max(w, h) > limit) {
-                    const double s     = double(limit) / std::max(w, h);
-                    const int gw       = std::max(1, int(std::nearbyint(w * s))), gh = std::max(1, int(std::nearbyint(h * s)));
+                    const double s = double(limit) / std::max(w, h);
+                    const int gw = std::max(1, int(std::nearbyint(w * s))), gh = std::max(1, int(std::nearbyint(h * s)));
                     const auto grounded = "reference_" + std::to_string(i) + "_grounded";
                     request.fields["references"] += "    " + grounded + " = tensor::interpolate(" + prompt_image + ", size = [" +
                                                     std::to_string(gw) + ", " + std::to_string(gh) + "], mode = \"area\")\n";
@@ -207,7 +214,7 @@ namespace sd::api {
         }
         if (has_vision || sd_version_is_minimax_h3_image(version) ||
             version == VERSION_FIBO2 || sd_version_is_llada_image(version) || sd_version_is_krea2(version) ||
-            sd_version_is_mage_flow(version) || sd_version_is_longcat(version) || sd_version_is_boogu_image(version)) {
+            sd_version_is_mage_flow(version) || sd_version_is_longcat(version) || sd_version_is_boogu_image(version) || version == VERSION_MING_IMAGE) {
             request.fields["prompt_options"] += ", media = [" + pixels + "]";
             if (!sd_version_is_llada_image(version) && version != VERSION_FIBO2)
                 request.fields["negative_prompt_options"] += ", media = [" + pixels + "]";

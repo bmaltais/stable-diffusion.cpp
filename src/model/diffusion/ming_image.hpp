@@ -40,10 +40,14 @@ namespace MingImage {
             blocks["final_layer"] = std::make_shared<ZImage::FinalLayer>(config.hidden_size, config.patch_size, config.out_channels);
         }
 
-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* timestep, ggml_tensor* context, ggml_tensor* direct, ggml_tensor* pe) {
+        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* timestep, ggml_tensor* context, ggml_tensor* direct, ggml_tensor* pe, const std::vector<ggml_tensor*>& ref_latents) {
             auto gctx           = ctx->ggml_ctx;
             const int64_t width = x->ne[0], height = x->ne[1];
             auto img            = DiT::pad_and_patchify(ctx, x, config.patch_size, config.patch_size, false);
+            const int64_t n_out = img->ne[1];
+            for (auto ref : ref_latents) {
+                img = ggml_concat(gctx, img, DiT::pad_and_patchify(ctx, ref, config.patch_size, config.patch_size, false), 1);
+            }
             img                 = std::dynamic_pointer_cast<Linear>(blocks["x_embedder"])->forward(ctx, img);
             auto txt            = std::dynamic_pointer_cast<RMSNorm>(blocks["cap_embedder.0"])->forward(ctx, context);
             txt                 = std::dynamic_pointer_cast<Linear>(blocks["cap_embedder.1"])->forward(ctx, txt);
@@ -65,7 +69,7 @@ namespace MingImage {
                 combined = std::dynamic_pointer_cast<ZImage::JointTransformerBlock>(blocks["layers." + std::to_string(i)])->forward(ctx, combined, pe, nullptr, t);
                 sd::ggml_graph_cut::mark_graph_cut(combined, "ming_image.layers." + std::to_string(i), "combined");
             }
-            img = ggml_ext_slice(ctx, combined, 1, n_txt, n_txt + n_img);
+            img = ggml_ext_slice(ctx, combined, 1, n_txt, n_txt + n_out);
             img = std::dynamic_pointer_cast<ZImage::FinalLayer>(blocks["final_layer"])->forward(ctx, img, t);
             img = DiT::unpatchify_and_crop(ctx, img, height, width, config.patch_size, config.patch_size, false);
             return ggml_scale(gctx, img, -1.f);
@@ -92,9 +96,13 @@ namespace MingImage {
 
         sd::Tensor<float> compute(int n_threads, const DiffusionParams& inputs) override {
             const auto* extra = diffusion_extra_as<MingImageDiffusionExtra>(inputs);
-            if (inputs.ref_latents != nullptr && !inputs.ref_latents->empty()) {
-                LOG_ERROR("Ming-Image reference-image conditioning is not supported");
-                return {};
+            static const std::vector<sd::Tensor<float>> no_refs;
+            const auto& refs = inputs.ref_latents != nullptr ? *inputs.ref_latents : no_refs;
+            for (const auto& ref : refs) {
+                if (ref.dim() != inputs.x->dim() || ref.shape()[0] != inputs.x->shape()[0] || ref.shape()[1] != inputs.x->shape()[1]) {
+                    LOG_ERROR("Ming-Image reference latents must have the target's shape");
+                    return {};
+                }
             }
             if (inputs.context == nullptr || extra->direct_context == nullptr) {
                 LOG_ERROR("Ming-Image requires both query and direct text conditions");
@@ -108,27 +116,24 @@ namespace MingImage {
                 auto direct  = make_input(*extra->direct_context);
                 GGML_ASSERT(x->ne[3] == 1);
                 const int64_t n_txt = context->ne[1] + direct->ne[1];
-                const int64_t n_img = ((x->ne[0] + config.patch_size - 1) / config.patch_size) *
+                std::vector<ggml_tensor*> ref_latents;
+                for (const auto& ref : refs) {
+                    ref_latents.push_back(make_input(ref));
+                }
+                const int frames    = 1 + static_cast<int>(ref_latents.size());
+                const int64_t n_img = frames * ((x->ne[0] + config.patch_size - 1) / config.patch_size) *
                                       ((x->ne[1] + config.patch_size - 1) / config.patch_size);
                 sd::PECacheKey pe_key("ming_image.pe");
-                pe_key.add_shape(x).add(n_txt).add(config.patch_size).add(config.theta).add(config.axes_dim);
+                pe_key.add_shape(x).add(n_txt).add(frames).add(config.patch_size).add(config.theta).add(config.axes_dim);
                 pe_key.add(config.axes_dim_sum).add(circular_x_enabled).add(circular_y_enabled);
                 auto pe  = make_input(pe_cache_.get_or_create(pe_key, [&]() {
-                    auto padded = finish_rope_pe(Rope::gen_z_image_pe(
-                        static_cast<int>(x->ne[1]), static_cast<int>(x->ne[0]), config.patch_size, 1,
-                        static_cast<int>(n_txt), ZImage::SEQ_MULTI_OF, {}, Rope::RefIndexMode::FIXED,
-                        config.theta, config.axes_dim));
-                    // Zero-masked alignment tokens cannot affect valid queries. Omit them while
-                    // retaining the padded caption length used to position image tokens.
-                    const size_t stride      = config.axes_dim_sum * 2;
-                    const int64_t padded_txt = n_txt + Rope::bound_mod(static_cast<int>(n_txt), ZImage::SEQ_MULTI_OF);
-                    std::vector<float> pe_values(padded.begin(), padded.begin() + n_txt * stride);
-                    pe_values.insert(pe_values.end(), padded.begin() + padded_txt * stride,
-                                     padded.begin() + (padded_txt + n_img) * stride);
+                    auto pe_values = finish_rope_pe(Rope::gen_ming_image_pe(
+                        static_cast<int>(x->ne[1]), static_cast<int>(x->ne[0]), config.patch_size,
+                        static_cast<int>(n_txt), ZImage::SEQ_MULTI_OF, frames, config.theta, config.axes_dim));
                     return sd::Tensor<float>({2, 2, config.axes_dim_sum / 2, n_txt + n_img}, std::move(pe_values));
                 }));
                 auto ctx = get_context();
-                auto out = model.forward(&ctx, x, t, context, direct, pe);
+                auto out = model.forward(&ctx, x, t, context, direct, pe, ref_latents);
                 ggml_build_forward_expand(gf, out);
                 return gf;
             };

@@ -99,6 +99,8 @@ namespace LLM {
         std::set<int> fullatt_block_indexes = {7, 15, 23, 31};
         std::vector<int> deepstack_visual_indexes;
         bool split_patch_embed = false;
+        // The Conv3d patch embedding stored flat, as a (C*pt*ph*pw) -> hidden linear (Ming-Image).
+        bool linear_patch_embed = false;
     };
 
     struct ImageGrid {
@@ -1077,14 +1079,17 @@ namespace LLM {
                          int patch_size          = 14,
                          int temporal_patch_size = 2,
                          int64_t in_channels     = 3,
-                         int64_t embed_dim       = 1152)
+                         int64_t embed_dim       = 1152,
+                         bool linear             = false)
             : split_patch_embed(split_patch_embed),
               bias(arch == LLMVisionArch::QWEN3_VL),
               patch_size(patch_size),
               temporal_patch_size(temporal_patch_size),
               in_channels(in_channels),
               embed_dim(embed_dim) {
-            if (split_patch_embed) {
+            if (linear) {
+                blocks["proj"] = std::make_shared<Linear>(in_channels * temporal_patch_size * patch_size * patch_size, embed_dim, false);
+            } else if (split_patch_embed) {
                 blocks["proj.0"] = std::shared_ptr<GGMLBlock>(new Conv2d(in_channels,
                                                                          embed_dim,
                                                                          {patch_size, patch_size},
@@ -1112,6 +1117,11 @@ namespace LLM {
         }
 
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
+            if (auto proj = std::dynamic_pointer_cast<Linear>(blocks["proj"])) {
+                x = ggml_reshape_2d(ctx->ggml_ctx, x, in_channels * temporal_patch_size * patch_size * patch_size,
+                                    ggml_nelements(x) / (in_channels * temporal_patch_size * patch_size * patch_size));
+                return proj->forward(ctx, x);
+            }
             x = ggml_reshape_4d(ctx->ggml_ctx,
                                 x,
                                 patch_size,
@@ -1361,7 +1371,8 @@ namespace LLM {
                                                                                     vision_params.patch_size,
                                                                                     vision_params.temporal_patch_size,
                                                                                     vision_params.in_channels,
-                                                                                    vision_params.hidden_size));
+                                                                                    vision_params.hidden_size,
+                                                                                    vision_params.linear_patch_embed));
             if (vision_params.num_position_embeddings > 0) {
                 blocks["pos_embed"] = std::make_shared<Embedding>(vision_params.num_position_embeddings, vision_params.hidden_size);
             }

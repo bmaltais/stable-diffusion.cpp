@@ -1832,6 +1832,7 @@ struct AnimaConditioner : public Conditioner {
 
 struct MingImageEmbedder : public Conditioner {
     bool supports_prompt_formatting() const override { return true; }
+    size_t max_reference_images() const override { return text_model->config.has_vision ? std::numeric_limits<size_t>::max() : 0; }
 
     std::shared_ptr<Tokenizer> tokenizer;
     std::shared_ptr<MingImageTE::MingImageTextRunner> text_model;
@@ -1863,21 +1864,99 @@ struct MingImageEmbedder : public Conditioner {
     void set_weight_adapter(const std::shared_ptr<WeightAdapter>& adapter) override { text_model->set_weight_adapter(adapter); }
     void runner_end() override { text_model->runner_end(); }
 
-    SDCondition get_learned_condition(int n_threads, const ConditionerParams& input) override {
-        if (input.ref_images != nullptr && !input.ref_images->empty()) {
-            LOG_ERROR("Ming-Image currently supports text-to-image only");
-            return {};
+    // Qwen2.5-VL smart_resize: both sides multiples of 28 within the pixel budget, then bicubic.
+    static sd::Tensor<float> smart_resize(const sd::Tensor<float>& image, double min_pixels, double max_pixels) {
+        const double width = static_cast<double>(image.shape()[0]), height = static_cast<double>(image.shape()[1]);
+        double w = std::max(28.0, std::nearbyint(width / 28) * 28), h = std::max(28.0, std::nearbyint(height / 28) * 28);
+        if (w * h > max_pixels) {
+            const double beta = std::sqrt(width * height / max_pixels);
+            w                 = std::max(28.0, std::floor(width / beta / 28) * 28);
+            h                 = std::max(28.0, std::floor(height / beta / 28) * 28);
+        } else if (w * h < min_pixels) {
+            const double beta = std::sqrt(min_pixels / (width * height));
+            w                 = std::ceil(width * beta / 28) * 28;
+            h                 = std::ceil(height * beta / 28) * 28;
         }
-        std::string prompt = sd::prompt_templates::ming_image(input.text, input.system_prompt, input.raw);
+        auto resized = sd::ops::interpolate(image, {static_cast<int64_t>(w), static_cast<int64_t>(h), image.shape()[2], image.shape()[3]},
+                                            sd::ops::InterpolateMode::Bicubic, false, true);
+        // The vendor resizes 8-bit pictures.
+        for (int64_t i = 0; i < resized.numel(); ++i) {
+            resized[i] = std::nearbyint(std::clamp(resized[i], 0.f, 1.f) * 255.f) / 255.f;
+        }
+        return resized;
+    }
+
+    // The vendor resizes twice: when it loads the picture, then to the ViT's fixed budget in the processor.
+    MingImageTE::ImageBlock encode_reference(int n_threads, const sd::Tensor<float>& ref) {
+        const auto rgb    = sd::ops::slice(ref, 2, 0, 3);
+        const auto loaded = smart_resize(rgb, 4 * 28 * 28, 1024 * 28 * 28);
+        const auto sized  = smart_resize(loaded, 451584, 451584);
+        const int width = static_cast<int>(sized.shape()[0]), height = static_cast<int>(sized.shape()[1]);
+        LOG_INFO("Ming-Image reference: %lldx%lld -> %dx%d for the vision tower",
+                 static_cast<long long>(ref.shape()[0]), static_cast<long long>(ref.shape()[1]), width, height);
+        MingImageTE::ImageBlock image;
+        image.grid_h = height / 28;
+        image.grid_w = width / 28;
+        image.embeds = text_model->encode_image(n_threads, clip_preprocess(sized, width, height));
+        return image;
+    }
+
+    // Each <imagePatch> becomes one token per merged patch of its picture.
+    static bool expand_image_tokens(std::vector<int>& tokens, std::vector<MingImageTE::ImageBlock>& images) {
+        constexpr int image_patch = 157157;
+        std::vector<int> expanded;
+        size_t next = 0;
+        for (int token : tokens) {
+            if (token != image_patch) {
+                expanded.push_back(token);
+                continue;
+            }
+            if (next == images.size()) {
+                return false;
+            }
+            images[next].start = static_cast<int64_t>(expanded.size());
+            expanded.insert(expanded.end(), images[next].grid_h * images[next].grid_w, image_patch);
+            ++next;
+        }
+        tokens = std::move(expanded);
+        return next == images.size();
+    }
+
+    SDCondition get_learned_condition(int n_threads, const ConditionerParams& input) override {
+        std::vector<MingImageTE::ImageBlock> images;
+        std::string text = input.text;
+        if (input.ref_images != nullptr && !input.ref_images->empty()) {
+            if (!text_model->config.has_vision) {
+                LOG_ERROR("Ming-Image reference pictures need a text encoder file with the vision tower");
+                return {};
+            }
+            std::string image_blocks;
+            for (const auto& ref : *input.ref_images) {
+                auto image = encode_reference(n_threads, ref);
+                if (image.embeds.empty()) {
+                    return {};
+                }
+                images.push_back(std::move(image));
+                image_blocks += (image_blocks.empty() ? "" : "\n\n") + std::string("<image><imagePatch></image>");
+            }
+            if (!input.raw) {
+                text = image_blocks + "\n" + text;
+            }
+        }
+        std::string prompt = sd::prompt_templates::ming_image(text, input.system_prompt, input.raw);
         std::vector<int> tokens;
         if (!tokenizer->encode(prompt, tokens, nullptr) || tokens.empty()) {
+            return {};
+        }
+        if (!images.empty() && !expand_image_tokens(tokens, images)) {
+            LOG_ERROR("Ming-Image needs exactly one <imagePatch> in the prompt for each reference picture");
             return {};
         }
         if (tokens.size() + 258 > 32768) {
             LOG_ERROR("Ming-Image prompt exceeds the text encoder context length");
             return {};
         }
-        auto output = text_model->compute(n_threads, tokens);
+        auto output = text_model->compute(n_threads, tokens, images);
         if (output.empty()) {
             return {};
         }

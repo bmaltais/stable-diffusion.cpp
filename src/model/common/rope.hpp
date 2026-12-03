@@ -1073,6 +1073,30 @@ namespace Rope {
         return result;
     }
 
+    // Ming-Image: caption, then one frame for the target and one for each reference, all with the same
+    // h/w. The zero-masked alignment tokens are left out, but images start after the padded length.
+    __STATIC_INLINE__ Embedding gen_ming_image_pe(int h,
+                                                  int w,
+                                                  int patch_size,
+                                                  int context_len,
+                                                  int seq_multi_of,
+                                                  int frames,
+                                                  int theta,
+                                                  const std::vector<int>& axes_dim) {
+        Embedding result;
+        const int padded_context_len = context_len + bound_mod(context_len, seq_multi_of);
+        for (int i = 0; i < context_len; ++i) {
+            result.ids.push_back({i + 1.f, 0.f, 0.f});
+        }
+        result.positions.append_tokens(context_len);
+        for (int frame = 0; frame < frames; ++frame) {
+            auto frame_ids = gen_flux_img_ids(h, w, patch_size, 1, 3, padded_context_len + 1 + frame, 0, 0, false, &result.positions);
+            result.ids     = concat_ids(result.ids, frame_ids, 1);
+        }
+        result.values = embed_nd(result.ids, 1, static_cast<float>(theta), axes_dim, result.layout, &result.frequencies);
+        return result;
+    }
+
     __STATIC_INLINE__ ggml_tensor* apply_rope(GGMLRunnerContext* runner_ctx,
                                               ggml_tensor* x,
                                               ggml_tensor* pe,
