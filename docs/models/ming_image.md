@@ -2,7 +2,7 @@
 
 [Ming-Image](https://github.com/inclusionAI/Ming-Image) 0.1 Design uses a 6B diffusion transformer (DiT), Ling-mini-2.0 for text conditioning, and the Ming-Image VAE. Text-to-image generation with RGBA output is supported.
 
-Reference pictures (`-r` / `--ref-image`) are also supported, for editing with an instruction. Each one is read by the text encoder's vision tower, so the `--llm` file must contain it, and is VAE-encoded at the output size into the DiT. Pick an output size with the first reference's aspect ratio: the picture is stretched to it.
+Reference pictures (`-r` / `--ref-image`) are also supported, for editing with an instruction. Each one is read by the text encoder's vision tower, so the `--llm` file must contain it, and is VAE-encoded at the output size into the DiT. A reference of another aspect ratio than the output is cut from the middle to the output's, never stretched, so pick an output size with the first reference's aspect ratio.
 
 ## Model files
 

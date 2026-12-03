@@ -99,10 +99,14 @@ namespace sd::api {
         const int factor = sd_version_is_qwen_image(version) ? 32 : 16;
         bool crop_only   = false;
         if (version == VERSION_MING_IMAGE) {
-            // The target's size with antialiased bilinear, as the vendor processor resizes its references.
-            LOG_INFO("reference %zu: %dx%d -> %dx%d before the VAE", index, width, height, target_width, target_height);
+            // The DiT takes every reference as a frame of the target's size: the largest middle part of the target's shape
+            // is scaled to it (antialiased bilinear, as the vendor processor resizes), so no reference is stretched.
+            const int crop_width  = std::max(1, std::min(width, int((int64_t(height) * target_width + target_height / 2) / target_height)));
+            const int crop_height = std::max(1, std::min(height, int((int64_t(width) * target_height + target_width / 2) / target_width)));
+            const int crop_x = (width - crop_width) / 2, crop_y = (height - crop_height) / 2;
+            LOG_INFO("reference %zu: %dx%d, middle %dx%d -> %dx%d before the VAE", index, width, height, crop_width, crop_height, target_width, target_height);
             const auto pixels = name + "_pixels";
-            request.fields["references"] += request.render("image_reference", {{"name", name}, {"channels", request.definition.geometry.image_channels}, {"width", target_width}, {"height", target_height}, {"fit_crop", true}, {"center_crop", false}, {"crop_only", false}, {"resize_width", target_width}, {"resize_height", target_height}, {"crop_x", 0}, {"crop_y", 0}, {"crop_width", width}, {"crop_height", height}, {"mode", literal("bilinear")}, {"encode", encode}, {"augment", false}, {"latent", "reference_latent_" + std::to_string(index)}});
+            request.fields["references"] += request.render("image_reference", {{"name", name}, {"channels", request.definition.geometry.image_channels}, {"width", target_width}, {"height", target_height}, {"fit_crop", true}, {"center_crop", false}, {"crop_only", false}, {"resize_width", target_width}, {"resize_height", target_height}, {"crop_x", crop_x}, {"crop_y", crop_y}, {"crop_width", crop_width}, {"crop_height", crop_height}, {"mode", literal("bilinear")}, {"encode", encode}, {"augment", false}, {"latent", "reference_latent_" + std::to_string(index)}});
             return pixels;
         }
         if (krea2_edit_layout(version, request.image.fugue.krea2_edit_format)) {
