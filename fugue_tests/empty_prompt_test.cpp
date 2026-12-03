@@ -17,7 +17,7 @@
 #include <vector>
 
 #include "api/generation.h"
-#include "conditioning/conditioner.hpp"
+#include "conditioning/llm_conditioner.h"
 #include "stable-diffusion.h"
 #include "tokenizers/qwen2_tokenizer.h"
 
@@ -104,7 +104,7 @@ namespace {
         std::vector<float> weights(tokens.size(), 1.f), mask;
         tokenizer.pad_tokens(tokens, &weights, &mask);
         expect(tokens.empty(), "the Qwen tokenizer makes no tokens of an empty prompt (the bug's cause)");
-        LLMEmbedder::keep_one_token(tokenizer, tokens, weights, mask);
+        sd::keep_one_token(tokenizer, tokens, weights, mask);
         expect(tokens == std::vector<int>{151643} && weights == std::vector<float>{1.f} && mask == std::vector<float>{1.f},
                "an empty MiniMax-H3 prompt is one attended pad token (151643), as ComfyUI's");
 
@@ -112,7 +112,7 @@ namespace {
         tokenizer.encode("a red panda", words);
         std::vector<float> word_weights(words.size(), 1.f), word_mask(words.size(), 1.f);
         const auto before = words;
-        LLMEmbedder::keep_one_token(tokenizer, words, word_weights, word_mask);
+        sd::keep_one_token(tokenizer, words, word_weights, word_mask);
         expect(!before.empty() && words == before, "a prompt with tokens is left alone");
     }
 }
