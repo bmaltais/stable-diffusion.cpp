@@ -20,6 +20,11 @@ namespace SD_CUDA_NAMESPACE {
     void register_rms_affine(ggml_backend_dev_t device);
     void register_group_norm(ggml_backend_dev_t device);  // Fugue #382
     void register_conv2d_f16(ggml_backend_dev_t device);  // Fugue #382
+    void register_vae_pad(ggml_backend_dev_t device);
+    void register_vae_frame_norm(ggml_backend_dev_t device);
+#if !defined(SD_CUDA_VENDOR_MUSA)
+    void register_swiglu_f16(ggml_backend_dev_t device);
+#endif
 #if defined(SD_CUDA_VENDOR_HIP)
     void register_wmma_attention(ggml_backend_dev_t device);
 #endif
@@ -43,6 +48,11 @@ namespace SD_CUDA_NAMESPACE {
         register_rms_affine(device);
         register_group_norm(device);
         register_conv2d_f16(device);
+        register_vae_pad(device);
+        register_vae_frame_norm(device);
+#if !defined(SD_CUDA_VENDOR_MUSA)
+        register_swiglu_f16(device);
+#endif
 #if defined(SD_CUDA_VENDOR_HIP)
         register_wmma_attention(device);
 #endif

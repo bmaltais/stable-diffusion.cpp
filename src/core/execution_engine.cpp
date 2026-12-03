@@ -14,6 +14,10 @@
 #include "core/tensor_ggml.hpp"
 #include "core/util.h"
 
+sd::weights::CapacityProvider& DeviceResidencyManager::capacity_provider() {
+    return *execution_engine();
+}
+
 std::shared_ptr<sd::ExecutionEngine> DeviceResidencyManager::execution_engine() {
     if (execution_engine_ == nullptr) {
         execution_engine_ = std::make_shared<sd::ExecutionEngine>(this);
@@ -64,7 +68,7 @@ namespace sd {
         ComputeWorkspace::Measurement measure(ggml_cgraph* graph, const std::unordered_set<const ggml_tensor*>* external_outputs = nullptr);
         std::vector<DeviceMemoryRequest> memory_requests(const std::vector<BackendBufferSize>& sizes, size_t pending_cache_bytes) const;
         bool fits(const std::vector<DeviceMemoryRequest>& requests, const std::vector<ggml_tensor*>& params, DeviceMemoryCheck check) const;
-        bool execute_segment(ggml_cgraph* graph, int n_threads, const std::function<void()>& on_before_compute);
+        bool execute_segment(ggml_cgraph* graph, int n_threads, SegmentWeightPipeline& weights);
         bool execute_graph(ggml_cgraph* graph, int n_threads, bool no_return, const std::function<bool()>& read_outputs);
         // Runs the plan's segments in order; can_fall_back makes a memory shortage found before the first segment
         // was allocated a warning, for execute_graph to retry with streamed weights.
@@ -455,6 +459,7 @@ namespace sd {
             }
             requests.push_back({size.backend, session_.owner_id(), pending,
                                 retained, limit});
+            requests.back().recoverable = task_.capacity_failure_recoverable;
         }
         return requests;
     }
@@ -467,14 +472,16 @@ namespace sd {
             return params.empty();
         }
         for (const auto& request : requests) {
-            if (!manager->fits_compute_backend_capacity(request, params, check)) {
+            const bool fits = check == DeviceMemoryCheck::Reclaimable ? engine_.fits_after_reclaim(*manager, request, params)
+                                                                      : manager->fits_compute_backend_capacity(request, params, check);
+            if (!fits) {
                 return false;
             }
         }
         return true;
     }
 
-    bool GraphExecution::execute_segment(ggml_cgraph* graph, int n_threads, const std::function<void()>& on_before_compute) {
+    bool GraphExecution::execute_segment(ggml_cgraph* graph, int n_threads, SegmentWeightPipeline& weights) {
         if (sd_backend_is_cpu(session_.backend_)) {
             sd_backend_cpu_set_n_threads(session_.backend_, n_threads);
         }
@@ -484,27 +491,36 @@ namespace sd {
         auto scheduler = session_.workspace_.scheduler();
         GGML_ASSERT(scheduler != nullptr);
         ggml_backend_sched_set_eval_callback(scheduler, sd_get_backend_eval_callback(), sd_get_backend_eval_callback_data());
+        // Vulkan's pageable uploads fill host staging buffers on this thread.
+        const bool defer_prefetch = weights.submit_after_compute();
 #ifndef SD_USE_UPSTREAM_GGML
         struct BeforeComputeCallback {
             ggml_backend_t backend;
-            const std::function<void()>& callback;
+            SegmentWeightPipeline& weights;
             bool invoked = false;
-        } before_compute{session_.backend_, on_before_compute};
-        ggml_backend_sched_set_compute_callback(
-            scheduler, [](ggml_backend_t backend, void* data) {
-                auto& hook = *static_cast<BeforeComputeCallback*>(data);
-                if (backend == hook.backend && !hook.invoked) {
-                    hook.invoked = true;
-                    hook.callback();
-                }
-            },
-            &before_compute);
-        const auto status = ggml_backend_sched_graph_compute_async(scheduler, graph);
-        ggml_backend_sched_set_compute_callback(scheduler, nullptr, nullptr);
+        } before_compute{session_.backend_, weights};
+        if (!defer_prefetch) {
+            ggml_backend_sched_set_compute_callback(
+                scheduler, [](ggml_backend_t backend, void* data) {
+                    auto& hook = *static_cast<BeforeComputeCallback*>(data);
+                    if (backend == hook.backend && !hook.invoked) {
+                        hook.invoked = true;
+                        hook.weights.submit_next();
+                    }
+                },
+                &before_compute);
+        }
 #else
-        on_before_compute();
-        const auto status = ggml_backend_sched_graph_compute_async(scheduler, graph);
+        if (!defer_prefetch)
+            weights.submit_next();
 #endif
+        const auto status = ggml_backend_sched_graph_compute_async(scheduler, graph);
+#ifndef SD_USE_UPSTREAM_GGML
+        if (!defer_prefetch)
+            ggml_backend_sched_set_compute_callback(scheduler, nullptr, nullptr);
+#endif
+        if (defer_prefetch && status == GGML_STATUS_SUCCESS)
+            weights.submit_next();
         session_.workspace_.synchronize();
         if (status != GGML_STATUS_SUCCESS) {
             last_compute_status_ = status;
@@ -668,8 +684,11 @@ namespace sd {
                 if (!device_memory_error_.empty()) {
                     device_memory_error_ = step + ": " + device_memory_error_;
                 }
-                // execute_graph retries a shortage found before the graph was allocated with streamed weights.
-                if (can_fall_back && !bound_ && current_compute_failure().out_of_memory) {
+                // Not an error: a shortage the caller retries with less work (LOG_INFO), and one found before the
+                // graph was allocated, which execute_graph retries with streamed weights (LOG_WARN).
+                if (task_.capacity_failure_recoverable && !device_memory_error_.empty()) {
+                    LOG_INFO("%s", step.c_str());
+                } else if (can_fall_back && !bound_ && current_compute_failure().out_of_memory) {
                     LOG_WARN("%s", step.c_str());
                 } else {
                     LOG_ERROR("%s", step.c_str());
@@ -724,7 +743,20 @@ namespace sd {
             auto ensure_capacity   = [&]() {
                 sync_runtime_residency();
                 auto requests = memory_requests(measurement.buffers, new_cache_bytes);
-                if (fits(requests, weights.params(index), DeviceMemoryCheck::TrimBufferCache)) {
+                if (manager != nullptr) {
+                    for (const auto& request : requests) {
+                        engine_.trim_buffer_pool(*manager, request, weights.params(index));
+                    }
+                }
+                if (fits(requests, weights.params(index), DeviceMemoryCheck::Inspect)) {
+                    return true;
+                }
+                // Shrinking the retained workspace is the last resort; later segments regrow it.
+                auto quiet_requests = requests;
+                for (auto& request : quiet_requests) {
+                    request.quiet = true;
+                }
+                if (weights.ensure_segment_capacity(index, quiet_requests, nullptr)) {
                     return true;
                 }
                 if (session_.workspace_.release_excess(measurement)) {
@@ -790,7 +822,7 @@ namespace sd {
             }
             LOG_DEBUG("%s executing segment %zu/%zu: %s", task_.description.c_str(),
                       index + 1, plan.segments.size(), segment.group_name.c_str());
-            if (!execute_segment(segment_graph, n_threads, [&]() { weights.submit_next(); })) {
+            if (!execute_segment(segment_graph, n_threads, weights)) {
                 return fail_segment("execution");
             }
             auto cache_status = session_.cache_.capture(segment_graph);
@@ -966,13 +998,26 @@ namespace sd {
         if (prefetch_buffer != nullptr && !prefetch_buffer->buffer) {
             prefetch_buffer->buffer.reset(sd_backend_try_alloc_buffer_from_cache(prefetch_buffer->type, prefetch_buffer->bytes));
         }
-        auto capacity      = [&]() { return manager.inspect_compute_backend_capacity(request, required_params, DeviceMemoryCheck::TrimBufferCache); };
+        auto capacity = [&]() {
+            trim_buffer_pool(manager, request, required_params);
+            return manager.inspect_compute_backend_capacity(request, required_params, DeviceMemoryCheck::Inspect);
+        };
         const auto initial = capacity();
         if (!initial.valid) {
             return false;
         }
         if (initial.fits()) {
             return true;
+        }
+        // Weight copies go first: a copy demoted once is cheap to drop later, while compute
+        // buffers are reused by every graph.
+        const auto candidates  = manager.plan_reclaim(request, required_params, preferred_eviction_order, protected_params);
+        auto protected_weights = protected_params;
+        protected_weights.insert(protected_weights.end(), required_params.begin(), required_params.end());
+        for (const auto& block : candidates) {
+            if (manager.evict_compute_backend_block(block, prefetch_buffer, &protected_weights) && capacity().fits(true)) {
+                return true;
+            }
         }
         for (auto& entry : sessions_) {
             auto& session = *entry.second;
@@ -981,52 +1026,6 @@ namespace sd {
                 if (capacity().fits(true)) {
                     return true;
                 }
-            }
-        }
-        auto protected_weights = protected_params;
-        protected_weights.insert(protected_weights.end(), required_params.begin(), required_params.end());
-        auto candidates = manager.evictable_compute_backend_blocks(request.compute_backend, protected_weights);
-        std::unordered_map<const ggml_tensor*, size_t> preferred_positions;
-        for (size_t index = 0; index < preferred_eviction_order.size(); ++index) {
-            for (auto* tensor : preferred_eviction_order[index]) {
-                auto* weight = manager.resolve_param_tensor(tensor);
-                preferred_positions.emplace(weight != nullptr ? weight : tensor, index);
-            }
-        }
-        auto preferred_position = [&](const WeightResidencyBlock& block) {
-            size_t position = 0;
-            // A shared allocation follows the last of its members in the eviction order.
-            for (auto* tensor : block.tensors) {
-                const auto found = preferred_positions.find(tensor);
-                if (found == preferred_positions.end()) {
-                    return SIZE_MAX;
-                }
-                position = std::max(position, found->second);
-            }
-            return position;
-        };
-        std::stable_sort(candidates.begin(), candidates.end(), [&](const auto& lhs, const auto& rhs) {
-            if (lhs.next_use != rhs.next_use)
-                return lhs.next_use > rhs.next_use;
-            const auto left = preferred_position(lhs), right = preferred_position(rhs);
-            if (manager.retains_idle_weights() && (left == SIZE_MAX) != (right == SIZE_MAX))
-                return left == SIZE_MAX;
-            if (lhs.requires_demotion != rhs.requires_demotion) {
-                return !lhs.requires_demotion;
-            }
-            if (!lhs.requires_demotion) {
-                if (left != right) {
-                    return left < right;
-                }
-                if (left != SIZE_MAX) {
-                    return false;
-                }
-            }
-            return lhs.last_use_epoch < rhs.last_use_epoch;
-        });
-        for (const auto& block : candidates) {
-            if (manager.evict_compute_backend_block(block, prefetch_buffer) && capacity().fits(true)) {
-                return true;
             }
         }
         auto available = capacity();
@@ -1049,7 +1048,11 @@ namespace sd {
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             } while (std::chrono::steady_clock::now() < deadline);
         }
-        available               = manager.inspect_compute_backend_capacity(request, required_params, DeviceMemoryCheck::Inspect, true);
+        if (request.quiet) {
+            return false;
+        }
+        available               = manager.inspect_compute_backend_capacity(request, required_params, DeviceMemoryCheck::Inspect,
+                                                                           !request.recoverable);
         const auto device_bytes = available.available_device_bytes == SIZE_MAX
                                       ? std::string("unknown")
                                       : sd_format("%.2f MB", available.available_device_bytes / (1024.0 * 1024.0));
@@ -1060,13 +1063,83 @@ namespace sd {
                                             ggml_backend_name(request.compute_backend),
                                             available.required_device_bytes / (1024.0 * 1024.0),
                                             available.required_budget_bytes / (1024.0 * 1024.0), device_bytes.c_str(), budget_bytes.c_str());
-        LOG_WARN("execution engine cannot make enough memory available: %s", shortage.c_str());
-        note_compute_failure(shortage, true);
-        // Fugue's helper looks for "not enough memory" in the log line; upstream's message travels with the result.
+        if (request.recoverable) {
+            LOG_INFO("execution engine cannot make enough memory available: %s", shortage.c_str());
+        } else {
+            // Fugue's helper looks for "not enough memory" in the log line; upstream's message travels with the result.
+            LOG_WARN("execution engine cannot make enough memory available: %s", shortage.c_str());
+            note_compute_failure(shortage, true);
+        }
         if (device_memory_error != nullptr && available.valid) {
             *device_memory_error = "execution engine cannot make enough memory available: " + shortage;
         }
         return false;
+    }
+
+    void ExecutionEngine::trim_buffer_pool(const DeviceResidencyManager& manager,
+                                           const DeviceMemoryRequest& request,
+                                           const std::vector<ggml_tensor*>& params) const {
+        if (request.compute_backend == nullptr || sd_backend_is_cpu(request.compute_backend))
+            return;
+        const auto capacity = manager.inspect_compute_backend_capacity(request, params, DeviceMemoryCheck::Inspect);
+        auto add            = [](size_t a, size_t b) { return b > SIZE_MAX - a ? SIZE_MAX : a + b; };
+        for (const auto& pool : capacity.pools) {
+            if (!pool.accounted) {
+                // An older backend may expose reuse without exposing the retained bytes.
+                if (pool.limit > 0)
+                    sd_backend_set_buffer_cache_enabled(pool.backend, false);
+                continue;
+            }
+            const size_t in_use = add(pool.resident, request.runtime_resident_bytes);
+            const size_t peak   = add(pool.resident, capacity.required_budget_bytes);
+            // If trimming alone cannot admit a prefetch, an evicted weight buffer may satisfy it without growing the pool.
+            const bool wait_for_eviction = request.prefetch_buffer && !request.prefetch_buffer->buffer && pool.limit > 0 &&
+                                           peak > pool.limit && add(in_use, pool.cached_bytes) <= pool.limit;
+            size_t cache_limit           = pool.limit == 0 ? SIZE_MAX : pool.limit - std::min(pool.limit, wait_for_eviction ? in_use : peak);
+            if (!wait_for_eviction && pool.total_bytes > 0 && pool.free_bytes < capacity.required_device_bytes) {
+                const size_t shortfall = capacity.required_device_bytes - pool.free_bytes;
+                cache_limit            = std::min(cache_limit, pool.cached_bytes - std::min(pool.cached_bytes, shortfall));
+            }
+            sd_backend_set_buffer_cache_limit(pool.device, cache_limit);
+            if (pool.cached_bytes <= cache_limit)
+                continue;
+            size_t free_bytes = 0, total_bytes = 0, cached_bytes = 0;
+            sd_backend_get_buffer_cache_memory(pool.device, free_bytes, total_bytes, cached_bytes);
+            // Virtual CUDA devices may regain only a fraction of the bytes released.
+            if (cached_bytes > 0 && free_bytes < capacity.required_device_bytes) {
+                sd_backend_set_buffer_cache_limit(pool.device, 0);
+                sd_backend_get_buffer_cache_memory(pool.device, free_bytes, total_bytes, cached_bytes);
+            }
+            LOG_DEBUG("execution engine trimmed the idle buffer pool on %s from %.2f MiB to %.2f MiB",
+                      ggml_backend_name(pool.backend), pool.cached_bytes / (1024.0 * 1024.0), cached_bytes / (1024.0 * 1024.0));
+        }
+    }
+
+    size_t ExecutionEngine::idle_workspace_bytes(uintptr_t owner_id, ggml_backend_t backend) const {
+        size_t bytes = 0;
+        for (const auto& entry : sessions_) {
+            const auto& session = *entry.second;
+            if (session.owner_id() == owner_id || session.executing_ || session.workspace_.active())
+                continue;
+            const size_t size = session.workspace_.bytes(backend);
+            bytes             = size > SIZE_MAX - bytes ? SIZE_MAX : bytes + size;
+        }
+        return bytes;
+    }
+
+    bool ExecutionEngine::fits_after_reclaim(const DeviceResidencyManager& manager,
+                                             const DeviceMemoryRequest& request,
+                                             const std::vector<ggml_tensor*>& params) const {
+        if (manager.fits_compute_backend_capacity(request, params, DeviceMemoryCheck::Inspect))
+            return true;
+        auto capacity = manager.inspect_compute_backend_capacity(request, params, DeviceMemoryCheck::Reclaimable);
+        // Each device gains only the idle workspaces it holds itself.
+        std::vector<ggml_backend_t> backends;
+        for (const auto& device : capacity.devices)
+            backends.push_back(device.backend);
+        for (auto backend : backends)
+            capacity.add_reclaimable(backend, idle_workspace_bytes(request.owner_id, backend));
+        return capacity.fits();
     }
 
     void ExecutionEngine::clear_cache(ExecutionSession& session) {

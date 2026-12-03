@@ -1,13 +1,20 @@
 #ifndef __EXAMPLES_CLI_DGL_H__
 #define __EXAMPLES_CLI_DGL_H__
 
+#include <map>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "common/dgl_model_sources.h"
+
 struct ArgOptions;
 struct SDContextParams;
+
+using DGLScriptArgs = std::map<std::string, std::string, std::less<>>;
+
+void apply_dgl_args(std::string& source, const DGLScriptArgs& args);
 
 struct DGLModeParams {
     std::string script_path;
@@ -15,9 +22,11 @@ struct DGLModeParams {
     std::string check_builtins_path;
     std::string max_ram;
     std::vector<std::pair<std::string, std::string>> tensor_paths;
+    DGLScriptArgs script_args;
     bool check_only = false;
     std::optional<bool> run_once;
     bool list_builtins = false;
+    DGLModelSourceOptions download;
 
     ArgOptions get_options();
     bool has_options() const;
