@@ -1674,8 +1674,8 @@ sd::weights::ReadTarget ModelManager::read_target(const TensorState& state, ggml
 }
 
 bool ModelManager::load_tensors(const std::vector<TensorState*>& states,
-                               const std::vector<TensorState*>& need_alloc,
-                               uintptr_t prefetch_owner) {
+                                const std::vector<TensorState*>& need_alloc,
+                                uintptr_t prefetch_owner) {
     // Collected after mmap and shared reuse, need_alloc contains the destinations safe to overwrite.
     std::unordered_set<TensorState*> writable;
     if (prefetch_owner)

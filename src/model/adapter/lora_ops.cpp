@@ -207,8 +207,8 @@ static ggml_tensor* lokr_linear_dense_w1(ggml_context* ctx,
                                          ggml_tensor* w2b,
                                          float scale) {
     const int64_t uq = w1->ne[0], up = w1->ne[1];
-    const int64_t vq    = w2 ? w2->ne[0] : w2b->ne[0];
-    const int64_t vp    = w2 ? w2->ne[1] : w2a->ne[1];
+    const int64_t vq = w2 ? w2->ne[0] : w2b->ne[0];
+    const int64_t vp = w2 ? w2->ne[1] : w2a->ne[1];
     // h is [q, ...]: every dimension after the first is rows here and comes back in the output's shape.
     const int64_t batch = ggml_nrows(h);
     const int64_t ne1 = h->ne[1], ne2 = h->ne[2], ne3 = h->ne[3];

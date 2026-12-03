@@ -110,7 +110,7 @@ namespace sd::dgl::ops {
             params.minimax_h3_references = &presentations;
         if (params.raw) {
             sd::current_compute_failure() = {};
-            auto condition = model.get_learned_condition(params);
+            auto condition                = model.get_learned_condition(params);
             if (condition.empty())
                 throw_compute_failure("prompt encoding failed");
             return condition;
@@ -155,7 +155,7 @@ namespace sd::dgl::ops {
         if (!params.prompt_input)
             params.text = sd::prompt_input_text(prompt);
         sd::current_compute_failure() = {};
-        auto condition = model.get_learned_condition(params);
+        auto condition                = model.get_learned_condition(params);
         if (condition.empty())
             throw_compute_failure("prompt encoding failed");
         return condition;

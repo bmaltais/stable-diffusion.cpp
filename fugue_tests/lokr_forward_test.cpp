@@ -124,8 +124,8 @@ namespace {
                 ggml_backend_tensor_set(t, m.v.data(), 0, ggml_nbytes(t));
             }
         }
-        bool ok = ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS &&
-                  out->ne[0] == c.up * c.vp && out->ne[1] == c.tokens && out->ne[2] == c.batches && ggml_nelements(out) == int64_t(c.up) * c.vp * rows;
+        bool ok      = ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS &&
+                       out->ne[0] == c.up * c.vp && out->ne[1] == c.tokens && out->ne[2] == c.batches && ggml_nelements(out) == int64_t(c.up) * c.vp * rows;
         double worst = -1;
         if (ok) {
             std::vector<float> got(ggml_nelements(out));

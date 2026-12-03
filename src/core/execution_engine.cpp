@@ -653,8 +653,8 @@ namespace sd {
     }
 
     bool GraphExecution::run_plan(ggml_cgraph* graph, const ggml_graph_cut::Plan& plan, bool segmented, bool can_fall_back, const ComputeWorkspace::Measurement& full_measurement, int n_threads, bool no_return, const std::function<bool()>& read_outputs) {
-        auto manager                = manager_;
-        bound_                      = false;
+        auto manager = manager_;
+        bound_       = false;
         // A retry must not report the status of the attempt before it.
         last_compute_status_        = GGML_STATUS_FAILED;
         const bool segments_changed = plan.segments.size() != session_.logged_segment_count_;
