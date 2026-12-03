@@ -68,6 +68,7 @@ namespace {
         int tokens     = 7;
         ggml_type type = GGML_TYPE_F32;
         float scale    = 0.75f;
+        int batches    = 1;  // above 1: h is [q, tokens, batches], and the output keeps that shape
     };
 
     void run(const Case& c) {
@@ -84,7 +85,13 @@ namespace {
             inputs.emplace_back(t, m);
             return std::make_pair(t, m);
         };
-        auto [x, xm] = add(c.tokens, c.uq * c.vq, GGML_TYPE_F32);
+        const int rows = c.tokens * c.batches;
+        auto [x, xm]   = add(rows, c.uq * c.vq, GGML_TYPE_F32);
+        if (c.batches > 1) {
+            x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, c.uq * c.vq, c.tokens, c.batches);
+            ggml_set_input(x);
+            inputs.back().first = x;
+        }
         ggml_tensor *w1 = nullptr, *w1a = nullptr, *w1b = nullptr, *w2 = nullptr, *w2a = nullptr, *w2b = nullptr;
         Matrix m1, m2;
         auto factor = [&](int out, int in, int rank, ggml_tensor*& w, ggml_tensor*& wa, ggml_tensor*& wb, Matrix& dense) {
@@ -118,7 +125,7 @@ namespace {
             }
         }
         bool ok = ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS &&
-                  out->ne[0] == c.up * c.vp && out->ne[1] == c.tokens && ggml_nelements(out) == int64_t(c.up) * c.vp * c.tokens;
+                  out->ne[0] == c.up * c.vp && out->ne[1] == c.tokens && out->ne[2] == c.batches && ggml_nelements(out) == int64_t(c.up) * c.vp * rows;
         double worst = -1;
         if (ok) {
             std::vector<float> got(ggml_nelements(out));
@@ -126,7 +133,7 @@ namespace {
             const Matrix w = kron(m1, m2);
             double peak    = 0;
             worst          = 0;
-            for (int t = 0; t < c.tokens; ++t)
+            for (int t = 0; t < rows; ++t)
                 for (int r = 0; r < w.rows; ++r) {
                     double sum = 0;
                     for (int k = 0; k < w.cols; ++k)
@@ -162,5 +169,9 @@ int main() {
     run({"low-rank w2, wide input", 3, 2, 8, 20, 0, 5});
     run({"low-rank w1", 3, 4, 20, 8, 2});
     run({"low-rank w1 and w2", 3, 4, 8, 20, 2, 5});
+    // Upstream's batched DiT inputs (ac0441a), on the dense-w1 path and the low-rank-w1 one.
+    run({"batched, wide output", 3, 2, 20, 8, 0, 0, 7, GGML_TYPE_F32, 0.75f, 2});
+    run({"batched, wide input", 3, 2, 8, 20, 0, 0, 7, GGML_TYPE_F32, 0.75f, 2});
+    run({"batched, low-rank w1", 3, 4, 20, 8, 2, 0, 7, GGML_TYPE_F32, 0.75f, 2});
     return failures ? 1 : 0;
 }

@@ -209,7 +209,11 @@ static ggml_tensor* lokr_linear_dense_w1(ggml_context* ctx,
     const int64_t uq = w1->ne[0], up = w1->ne[1];
     const int64_t vq    = w2 ? w2->ne[0] : w2b->ne[0];
     const int64_t vp    = w2 ? w2->ne[1] : w2a->ne[1];
-    const int64_t batch = h->ne[1];
+    // h is [q, ...]: every dimension after the first is rows here and comes back in the output's shape.
+    const int64_t batch = ggml_nrows(h);
+    const int64_t ne1 = h->ne[1], ne2 = h->ne[2], ne3 = h->ne[3];
+    if (!ggml_is_contiguous(h))
+        h = ggml_cont(ctx, h);
 
     if (w1->type != GGML_TYPE_F32)
         w1 = ggml_cast(ctx, w1, GGML_TYPE_F32);
@@ -229,7 +233,7 @@ static ggml_tensor* lokr_linear_dense_w1(ggml_context* ctx,
         return w2 ? ggml_mul_mat(ctx, w2, x) : ggml_mul_mat(ctx, w2a, ggml_mul_mat(ctx, w2b, x));
     };
     h = vq <= vp ? inner(mix(h, vq), up) : mix(inner(h, uq), vp);
-    return ggml_reshape_2d(ctx, h, up * vp, batch);
+    return ggml_reshape_4d(ctx, h, up * vp, ne1, ne2, ne3);
 }
 
 ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
