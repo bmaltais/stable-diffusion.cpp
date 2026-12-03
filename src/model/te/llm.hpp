@@ -1117,7 +1117,9 @@ namespace LLM {
         }
 
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
-            if (auto proj = std::dynamic_pointer_cast<Linear>(blocks["proj"])) {
+            // find, not [], so that a tower with a split patch embed gets no null "proj" block
+            const auto found = blocks.find("proj");
+            if (auto proj = found == blocks.end() ? nullptr : std::dynamic_pointer_cast<Linear>(found->second)) {
                 x = ggml_reshape_2d(ctx->ggml_ctx, x, in_channels * temporal_patch_size * patch_size * patch_size,
                                     ggml_nelements(x) / (in_channels * temporal_patch_size * patch_size * patch_size));
                 return proj->forward(ctx, x);
