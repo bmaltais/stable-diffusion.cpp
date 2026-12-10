@@ -775,7 +775,10 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
     float scale = (1.0f / sqrt((float)d_head));
 
 #ifndef SD_USE_UPSTREAM_GGML
-    if (attn_type == SDAttentionType::SAGE || attn_type == SDAttentionType::INT8 || attn_type == SDAttentionType::SOL) {
+    // SageAttention only where it beats flash attention (Fugue #382): a head of 64 or 128 and no K/V range
+    // scaling, which would cost the copies it saves (Z-Image: 3% slower a step on an RTX 3090).
+    const bool sage_pays = attn_type != SDAttentionType::SAGE || ((d_head == 64 || d_head == 128) && kv_scale == 1.0f);
+    if (sage_pays && (attn_type == SDAttentionType::SAGE || attn_type == SDAttentionType::INT8 || attn_type == SDAttentionType::SOL)) {
         auto out = ggml_ext_cuda_attention(runner_ctx, q, k, v, mask, skip_reshape, attn_type,
                                            n_head, n_kv_head, d_head, L_q, L_k, N, scale, kv_scale, sol_exact_prefix);
         if (out != nullptr) {
