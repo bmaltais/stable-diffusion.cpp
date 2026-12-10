@@ -1,5 +1,7 @@
 #include "weights/residency.h"
 
+#include "core/execution_engine.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <iterator>
@@ -732,8 +734,15 @@ namespace sd::weights {
                                                    bytes, ggml_backend_name(compute_backend));
                     if (host)
                         host_memory_error_ = message;
-                    LOG_ERROR("%s", message.c_str());
-                    return host ? AllocStatus::AllocFailed : AllocStatus::DeviceAllocFailed;
+                    if (host) {
+                        LOG_ERROR("%s", message.c_str());
+                        return AllocStatus::AllocFailed;
+                    }
+                    // Out of memory, which the execution engine can answer by streaming the weights: a warning, as
+                    // the engine logs the error when it cannot (Fugue #449).
+                    LOG_WARN("%s", message.c_str());
+                    sd::note_compute_failure(message, true);
+                    return AllocStatus::DeviceAllocFailed;
                 }
                 ggml_backend_buffer_set_usage(compute_buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
                 auto block = std::make_unique<ComputeStagingBlock>();
