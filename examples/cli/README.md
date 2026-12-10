@@ -49,6 +49,17 @@ before execution at debug level (`--log-level debug`).
 
 Run a [DGL program](../../docs/dgl.md) with `sd-cli -M dgl --script program.dgl`.
 DGL mode accepts the same logging options and sends logs to stderr.
+
+DGL previews are off by default. Use `--preview on` (or `true`, `yes`, or
+`1`) to enable them, and `--preview off` (or `none`, `false`, `no`, or `0`)
+to disable them. Use `--preview-path`, `--preview-interval`, and
+`--preview-noisy` to configure the output.
+
+The script selects the preview method. Sampling uses projection by default,
+and `preview(decoder = ...)` uses the supplied decoder. Passing `proj`, `tae`,
+or `vae` to `--preview` enables previews and prints a warning that the script
+selects the method.
+
 See [Automatic DGL model downloads](#automatic-dgl-model-downloads) to fetch
 missing model files.
 
@@ -73,11 +84,14 @@ Image and video generation release each model after its last use as well,
 except for image batches (`-b` greater than 1), which keep models loaded across
 the batch.
 
-`--flash-attn on|off|auto` defaults to `auto`, selecting flash attention for each
-compute backend during context creation. See [Backend selection](../../docs/guides/backend.md#flash-attention---flash-attn-onoffauto)
-for probing behavior.
-Use module assignments such as `--flash-attn auto,te=off,vae=on` to override
-individual modules.
+`--attn-type auto|flash|sage|int8|sol|off` defaults to `auto`, selecting flash
+attention for each compute backend during context creation. `sage` and `int8`
+(alias `i8`) use CUDA quantized attention in the diffusion model. `sol` enables
+Sol-Attn on compatible diffusion layers. See
+[Backend selection](../../docs/guides/backend.md#attention-type---attn-type) for
+probing behavior and the aliases `--flash-attn`, `--sage-attn`, `--fa`, and
+`--diffusion-fa`. Use module assignments such as `--attn-type auto,te=off,vae=flash`
+to override individual modules.
 
 `--conv-direct on|off|auto` also defaults to `auto`, enabling direct convolution
 on backends with implicit GEMM implementations. Use `--conv-direct auto,vae=off`
@@ -156,17 +170,17 @@ Pass `--autodl on` to fetch missing files declared with a SHA-256 digest in
 Existing regular files are reused, and `--check` stays offline. HTTPS downloads
 require [OpenSSL support](../../docs/build.md#openssl-support).
 
-Run the SD 1.5 example from the build directory. It downloads to
-`../models/checkpoints`, so authorize `../models` for downloads.
+Run the SD 1.5 example from the repository root. It downloads to
+`models/checkpoints/` and saves the result under `output/`.
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\sd\sd1-5-txt2img.dgl `
-  --autodl on --allow-download-dir ..\models
+New-Item -ItemType Directory -Force output | Out-Null
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\sd\sd1-5-txt2img.dgl --autodl on
 ```
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/sd/sd1-5-txt2img.dgl \
-  --autodl on --allow-download-dir ../models
+mkdir -p output
+./build/bin/sd-cli -M dgl --script dgl-templates/sd/sd1-5-txt2img.dgl --autodl on
 ```
 
 Downloads can write under the working directory by default. Repeat

@@ -29,6 +29,7 @@ namespace sd::weights {
         } else {
             ggml_backend_tensor_copy_async(copy.source_backend, queue, const_cast<ggml_tensor*>(copy.source), copy.destination);
         }
+        record_weight_upload(copy.source, copy.destination);
     }
 
     ggml_backend_t WeightTransfer::queue_for(ggml_backend_t compute_backend) {
@@ -44,7 +45,7 @@ namespace sd::weights {
         if (queue == nullptr) {
             // Not cached, so a later prefetch retries; warn once per device.
             if (failed_.insert(compute_backend).second)
-                LOG_WARN("model manager failed to create a prefetch backend for %s", ggml_backend_name(compute_backend));
+                LOG_WARN("weight transfer failed to create a prefetch backend for %s", ggml_backend_name(compute_backend));
             return nullptr;
         }
         queues_[compute_backend] = queue;
@@ -117,6 +118,7 @@ namespace sd::weights {
                 used += GGML_PAD(chunk, copy_alignment);
                 offset += chunk;
             }
+            record_weight_upload(copy.source, copy.destination);
         }
         // The last batch event protects both the slot and the destination tensors.
         pending.event = finish_batch();

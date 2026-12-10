@@ -367,7 +367,7 @@ namespace sd::api::fugue_stage {
                      : ", fugue_width = width, fugue_height = height";
     }
 
-    sd_status_t run_image(GenerationContext& context, std::shared_ptr<sd_opt_t> options, OptConfig config, int64_t seed, sd_result_t** out) {
+    sd_status_t run_image(GenerationRun& request, GenerationContext& context, std::shared_ptr<sd_opt_t> options, OptConfig config, int64_t seed, sd_result_t** out) {
         const std::string stop = text(config.image.fugue.stop_after);
         check_stop(stop);
         const auto& definition = context.model.definition(context);
@@ -423,7 +423,7 @@ namespace sd::api::fugue_stage {
                     returned = "{fugue_latent = " + rendered.result_latent() + size_fields(false) + "}";
             }
             rendered.cut(program, replace, returned);
-            auto value = execute_program(context, program);
+            auto value = request.execute_program(program);
             if (stop == "init") {
                 if (!fugue.init_latent_out)
                     refuse("stopping after init writes init_latent_out");
@@ -453,7 +453,7 @@ namespace sd::api::fugue_stage {
         return SD_STATUS_OK;
     }
 
-    sd_status_t run_video(GenerationContext& context, std::shared_ptr<sd_opt_t> options, const OptConfig& config, int64_t seed, sd_result_t** out) {
+    sd_status_t run_video(GenerationRun& request, GenerationContext& context, std::shared_ptr<sd_opt_t> options, const OptConfig& config, int64_t seed, sd_result_t** out) {
         const auto& video = config.video;
         const auto& fugue = video.fugue;
         const std::string stop = text(fugue.stop_after);
@@ -513,7 +513,7 @@ namespace sd::api::fugue_stage {
             }
         }
         rendered.cut(program, replace, returned);
-        auto value  = execute_program(context, program);
+        auto value  = request.execute_program(program);
         auto result = std::make_unique<sd_result_t>();
         if (stop == "init") {
             if (!fugue.init_latent_out)

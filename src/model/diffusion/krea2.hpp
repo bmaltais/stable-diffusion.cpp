@@ -241,7 +241,7 @@ namespace Krea2 {
                                           heads,
                                           mask,
                                           false,
-                                          ctx->flash_attn_enabled);
+                                          ctx->attn_type);
         }
 
     public:
