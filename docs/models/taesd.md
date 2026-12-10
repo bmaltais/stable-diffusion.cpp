@@ -100,27 +100,28 @@ tiny autoencoder matching that model. See [Web UI guide](../../examples/server/R
 
 ### DGL
 
-The [SD 1.5 example](../dgl/taesd/sd1-5-taesd-preview.dgl) uses TAESD to
+The [SD 1.5 example](../../dgl-templates/taesd/sd1-5-taesd-preview.dgl) uses TAESD to
 decode the final image and passes the same decoder to `preview(decoder = vae)`.
-Running it with `sd-cli -M dgl` writes the final PNG. To receive intermediate
-images, run it in a host that registers a DGL preview callback in `"tae"` mode.
+Running it with `sd-cli -M dgl` writes the final PNG. Add `--preview on` for
+intermediate images. Applications can receive them by registering a DGL
+progress callback with preview mode `"tae"`.
 See [progress and previews](../dgl.md#progress-preview-and-cancellation).
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\taesd\sd1-5-taesd-preview.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\taesd\sd1-5-taesd-preview.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/taesd/sd1-5-taesd-preview.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/taesd/sd1-5-taesd-preview.dgl
 ```
 
 Add `--check` to validate syntax and types without loading weights. See the

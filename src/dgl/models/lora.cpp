@@ -32,7 +32,7 @@ namespace sd::dgl::models {
         // Offloading can signal limited compute memory, so avoid merged copies in auto mode.
         if (row_split || backends.params_backend_is_disk(module) ||
             backends.params_backend(module) != backends.runtime_backend(module))
-            return LORA_APPLY_AT_RUNTIME;
+            return LORA_APPLY_FORWARD;
 
         // An immediate INT8 merge keeps an unmerged copy of every target weight and its scale on
         // the compute device beside the resident params (ModelManager::needs_lora_staging), so a
@@ -57,7 +57,7 @@ namespace sd::dgl::models {
                    ggml_is_quantized(tensor.type) ||
                    (tensor.expected_type < GGML_TYPE_COUNT && ggml_is_quantized(tensor.expected_type));
         });
-        return quantized ? LORA_APPLY_AT_RUNTIME : LORA_APPLY_IMMEDIATELY;
+        return quantized ? LORA_APPLY_FORWARD : LORA_APPLY_MERGE;
     }
 
     static bool is_patch_tensor(std::string_view suffix) {
@@ -87,7 +87,7 @@ namespace sd::dgl::models {
         ready_ = false;
     }
 
-    bool LoraExecution::prepare(const LoraConfig& config, const std::shared_ptr<ModelManager::ResourceHandle>& weights, SDVersion version, SDBackendManager& backends, SDBackendModule module, int n_threads, bool immediately) {
+    bool LoraExecution::prepare(const LoraConfig& config, const std::shared_ptr<ModelManager::ResourceHandle>& weights, SDVersion version, SDBackendManager& backends, SDBackendModule module, int n_threads, bool merge_weights) {
         if (ready_)
             return true;
         std::vector<ModelManager::LoraSpec> specs;
@@ -137,13 +137,13 @@ namespace sd::dgl::models {
             spec.prepared     = model;
             models.push_back(std::move(model));
         }
-        if (!weights->set_loras(immediately ? std::move(specs) : std::vector<ModelManager::LoraSpec>{},
-                                version, immediately ? std::move(targets) : std::set<std::string>{}))
+        if (!weights->set_loras(merge_weights ? std::move(specs) : std::vector<ModelManager::LoraSpec>{},
+                                version, merge_weights ? std::move(targets) : std::set<std::string>{}))
             return false;
-        if (!immediately && !models.empty())
+        if (!merge_weights && !models.empty())
             adapter_ = std::make_shared<MultiLoraAdapter>(models);
         if (!models.empty())
-            LOG_INFO("apply lora %s", immediately ? "immediately" : "at runtime");
+            LOG_INFO("LoRA apply mode: %s", sd_lora_apply_mode_name(merge_weights ? LORA_APPLY_MERGE : LORA_APPLY_FORWARD));
         module_ = module;
         models_ = std::move(models);
         ready_  = true;

@@ -16,8 +16,8 @@ namespace sd::api::fugue_stage {
     bool wanted(const ImageConfig& image);
     bool wanted(const VideoConfig& video);
 
-    sd_status_t run_image(GenerationContext& context, std::shared_ptr<sd_opt_t> options, OptConfig config, int64_t seed, sd_result_t** out);
-    sd_status_t run_video(GenerationContext& context, std::shared_ptr<sd_opt_t> options, const OptConfig& config, int64_t seed, sd_result_t** out);
+    sd_status_t run_image(GenerationRun& request, GenerationContext& context, std::shared_ptr<sd_opt_t> options, OptConfig config, int64_t seed, sd_result_t** out);
+    sd_status_t run_video(GenerationRun& request, GenerationContext& context, std::shared_ptr<sd_opt_t> options, const OptConfig& config, int64_t seed, sd_result_t** out);
 
     // The fugue:: built-ins the cut programs call.
     void register_operations(dgl::Registry& registry);
