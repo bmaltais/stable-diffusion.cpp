@@ -207,6 +207,9 @@ namespace sd::api::fugue_stage {
         int height = 0;
         int frames = 0;
         int fps    = 0;
+        // MiniMax-H3 only: the factor its sound rides the packed latent at, as the sample used it
+        // (the decode needs the same one; see run_video).
+        std::string audio_scale;
     };
 
     static void save_latents(const std::string& path, const std::vector<sd::Tensor<float>>& latents, const std::string& version, const LatentSize& size) {
@@ -221,6 +224,8 @@ namespace sd::api::fugue_stage {
             file.meta["frames"] = std::to_string(size.frames);
             file.meta["fps"]    = std::to_string(size.fps);
         }
+        if (!size.audio_scale.empty())
+            file.meta["audio_scale"] = size.audio_scale;
         fugue_stages::put_list(file, "latent", latents);
         if (!fugue_stages::write_file(path, file))
             refuse("cannot write latent '" + path + "'");
@@ -250,6 +255,10 @@ namespace sd::api::fugue_stage {
             size.frames = field_int(value, "fugue_frames");
             size.fps    = field_int(value, "fugue_fps");
         }
+        // Written as the DGL source writes the number, so the decode reads back the very same value.
+        const auto scale = value.fields.find("fugue_audio_scale");
+        if (scale != value.fields.end())
+            size.audio_scale = nlohmann::json(scale->second.scalar.get<double>()).dump();
         return size;
     }
 
@@ -464,9 +473,13 @@ namespace sd::api::fugue_stage {
             refuse("a video's init latent is made from init_video");
         if (fugue.init_latent_in && fugue.init_video)
             refuse("init_video and init_latent_in both start the clip");
-        if (video.hires.enabled || sd_version_is_ltxav(definition.version) || sd_version_is_minimax_h3(definition.version) ||
-            definition.version == VERSION_WAN2_2_S2V)
+        const bool h3 = sd_version_is_minimax_h3(definition.version);
+        if (video.hires.enabled || sd_version_is_ltxav(definition.version) || definition.version == VERSION_WAN2_2_S2V)
             refuse(version + " cannot run in stages (latent upscale or audio)");
+        // H3's latent packs the sound in with the picture, so a start latent made from a clip alone
+        // cannot take its place (the clip goes in as a reference video instead).
+        if (h3 && (fugue.init_video || fugue.init_latent_in))
+            refuse(version + " does not redraw a start latent; give the clip as a reference video");
 
         auto program = video_program(context, video, options.get(), seed);
         const Rendered rendered(program.source);
@@ -477,6 +490,22 @@ namespace sd::api::fugue_stage {
             if (read_latents(fugue.latent_in, version).size() != 1)
                 refuse(std::string("the latent '") + fugue.latent_in + "' does not hold one latent");
             replace[latent] = {"    " + latent + " = fugue::load_latent(" + quoted(fugue.latent_in) + ", " + quoted(version) + ")"};
+            if (h3) {
+                // The sound is unpacked with the shift the sample packed it with, which the file carries.
+                const auto meta  = read_stage(fugue.latent_in, "fugue/latent", version).meta;
+                const auto found = meta.find("audio_scale");
+                if (found == meta.end() || found->second.empty())
+                    refuse("the latent '" + std::string(fugue.latent_in) + "' has no audio_scale; sample it again");
+                if (rendered.has("sound_latent")) {
+                    auto unpack            = rendered.value_of("sound_latent");
+                    const std::string use  = "audio_scale = audio_scale";
+                    const auto at          = unpack.find(use);
+                    if (at == std::string::npos)
+                        refuse("this program does not unpack its sound where expected");
+                    unpack.replace(at, use.size(), "audio_scale = " + found->second);
+                    replace["sound_latent"] = {"    sound_latent = " + unpack};
+                }
+            }
         } else {
             std::vector<std::string> start;
             if (fugue.init_video) {
@@ -509,7 +538,7 @@ namespace sd::api::fugue_stage {
                         replace["split"] = {"    split = math::min(0 - math::min(0 - (high_noise_steps - (fugue_steps + 1 - tensor::numel(sigmas))), 0), tensor::numel(sigmas) - 1)"};
                 }
                 if (stop == "sample")
-                    returned = "{fugue_latent = " + latent + size_fields(true) + "}";
+                    returned = "{fugue_latent = " + latent + size_fields(true) + (h3 ? ", fugue_audio_scale = audio_scale" : "") + "}";
             }
         }
         rendered.cut(program, replace, returned);
