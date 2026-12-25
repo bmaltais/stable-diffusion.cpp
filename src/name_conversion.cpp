@@ -1,5 +1,6 @@
 #include <initializer_list>
 #include <map>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -952,6 +953,9 @@ std::string convert_diffusers_dit_to_original_krea2(std::string name) {
         {"txt_in.norm.", "txtmlp.0."},
         {"last.norm.weight", "last.norm.scale"},
         {"last.modulation.weight", "last.modulation.lin"},
+        // LoRA suffix conversion adds .weight, but Krea2 registers these parameters directly.
+        {".scale.weight.", ".scale."},
+        {".lin.weight.", ".lin."},
     };
 
     replace_with_prefix_map(name, prefix_map);
