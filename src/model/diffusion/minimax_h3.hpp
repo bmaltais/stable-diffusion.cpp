@@ -495,7 +495,8 @@ namespace MiniMaxH3 {
                 k = attention_layout(ctx->ggml_ctx, k);
             }
             const int64_t group_heads = v->ne[1];
-            const auto attn_type      = ctx->attn_type == SDAttentionType::SOL && exact_prefix < 0 ? SDAttentionType::FLASH : ctx->attn_type;
+            const bool sparse         = ctx->attn_type == SDAttentionType::SOL || ctx->attn_type == SDAttentionType::SPARK;
+            const auto attn_type      = sparse && exact_prefix < 0 ? SDAttentionType::FLASH : ctx->attn_type;
             auto out                  = ggml_ext_attention_ext(ctx,
                                                                q,
                                                                k,
@@ -506,7 +507,7 @@ namespace MiniMaxH3 {
                                                                attn_type,
                                                                1.f / 128.f,
                                                                nullptr,
-                                                               std::max<int64_t>(0, exact_prefix));
+                                                               exact_prefix);
             return out;
         }
 
@@ -1097,7 +1098,7 @@ namespace MiniMaxH3 {
         std::vector<SequenceSegment> sequence_segments;
         TokenModulationSpan video_segment{};
         TokenModulationSpan audio_segment{};
-        // Distinct (t, r) rows of the modulation table; r == t for single-time checkpoints.
+        // (t, r) rows of the modulation table; r == t for single-time checkpoints.
         std::vector<float> timesteps;
         std::vector<float> endpoints;
     };
@@ -1117,17 +1118,6 @@ namespace MiniMaxH3 {
                 (static_cast<float>(i) * (ratio / count) + (1.f - ratio) * 0.5f) * 32.f;
         }
         return result;
-    }
-
-    static int find_or_add_timestep(PackedSequenceLayout* layout, float value, float endpoint) {
-        for (size_t i = 0; i < layout->timesteps.size(); ++i) {
-            if (layout->timesteps[i] == value && layout->endpoints[i] == endpoint) {
-                return static_cast<int>(i);
-            }
-        }
-        layout->timesteps.push_back(value);
-        layout->endpoints.push_back(endpoint);
-        return static_cast<int>(layout->timesteps.size() - 1);
     }
 
     static PackedSequenceLayout build_layout(int64_t text_len,
@@ -1161,13 +1151,16 @@ namespace MiniMaxH3 {
         }
         layout.sequence_segments.push_back({0, text_len, SequenceKind::TEXT});
 
+        // Keep the modulation shape stable even when schedules coincide or references are absent.
+        constexpr int video_time_row           = 0;
+        constexpr int audio_time_row           = 1;
+        constexpr int condition_time_row       = 2;
+        constexpr int audio_condition_time_row = 3;
         // Conditions stay at their own noise level, so their endpoint equals their timestep.
-        float condition_t            = std::max(video_t, VISUAL_COND_TIMESTEP);
-        float audio_condition_t      = std::max(audio_timestep, 1.f);
-        int video_time_row           = find_or_add_timestep(&layout, video_t, video_r);
-        int audio_time_row           = find_or_add_timestep(&layout, audio_timestep, audio_r);
-        int condition_time_row       = find_or_add_timestep(&layout, condition_t, condition_t);
-        int audio_condition_time_row = find_or_add_timestep(&layout, audio_condition_t, audio_condition_t);
+        const float condition_t       = std::max(video_t, VISUAL_COND_TIMESTEP);
+        const float audio_condition_t = std::max(audio_timestep, 1.f);
+        layout.timesteps              = {video_t, audio_timestep, condition_t, audio_condition_t};
+        layout.endpoints              = {video_r, audio_r, condition_t, audio_condition_t};
 
         int64_t run_start = 0;
         int current_tag   = text_tags.empty() ? 1 : text_tags[0];
@@ -1625,7 +1618,8 @@ namespace MiniMaxH3 {
                 return restore_trailing_singleton_dims(GGMLRunner::compute([&] { return get_graph(0); }, n_threads, false),
                                                        params.x->dim());
             };
-            if (!can_segment_graph() || (attn_type != SDAttentionType::FLASH && attn_type != SDAttentionType::SOL)) {
+            if (!can_segment_graph() || (attn_type != SDAttentionType::FLASH && attn_type != SDAttentionType::SOL &&
+                                         attn_type != SDAttentionType::SPARK)) {
                 return whole_graph();
             }
 

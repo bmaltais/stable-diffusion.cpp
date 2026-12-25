@@ -651,7 +651,7 @@ struct LLMEmbedder : public Conditioner {
                                       const ConditionerParams& params) override {
         ConditionerParams conditioner_params = params;
         sd::PromptInput prompt_with_references;
-        if (version == VERSION_MOSS_IMAGE && params.ref_images && !params.ref_images->empty()) {
+        if ((version == VERSION_MOSS_IMAGE || (sd_version_is_krea2(version) && params.image_labels)) && params.ref_images && !params.ref_images->empty()) {
             for (size_t i = 0; i < params.ref_images->size(); ++i) {
                 const auto& source = (*params.ref_images)[i];
                 const auto width = source.shape()[0], height = source.shape()[1];
@@ -1107,7 +1107,8 @@ struct LLMEmbedder : public Conditioner {
             out_layers                       = {2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35};
 
             prompt = system_prefix("<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, quantity, text, spatial relationships of the objects and background:<|im_end|>\n<|im_start|>user\n");
-            if (llm->enable_vision && conditioner_params.ref_images != nullptr && !conditioner_params.ref_images->empty()) {
+            // The labelled layout is built above from prompt_input (upstream #2621); only the Krea 2 Edit layout (no "Picture N: " text) keeps this block.
+            if (!conditioner_params.image_labels && llm->enable_vision && conditioner_params.ref_images != nullptr && !conditioner_params.ref_images->empty()) {
                 std::string img_prompt        = "";
                 const std::string placeholder = "<|image_pad|>";
                 for (int i = 0; i < conditioner_params.ref_images->size(); i++) {
@@ -1122,8 +1123,7 @@ struct LLMEmbedder : public Conditioner {
                                          static_cast<int>(std::round(static_cast<double>(width) / factor)) * factor);
 
                     LOG_VERBOSE("resize conditioner ref image %d from %dx%d to %dx%d", i, height, width, h_bar, w_bar);
-                    if (!conditioner_params.image_labels)
-                        LOG_INFO("Krea 2 Edit: vision reference %d at %dx%d", i, w_bar, h_bar);
+                    LOG_INFO("Krea 2 Edit: vision reference %d at %dx%d", i, w_bar, h_bar);
 
                     auto resized_image = clip_preprocess(image, w_bar, h_bar);
                     auto image_embed   = llm->encode_image(n_threads, resized_image, false);
@@ -1131,8 +1131,7 @@ struct LLMEmbedder : public Conditioner {
                         return {};
 
                     // The Krea 2 Edit layout (ComfyUI-Krea2Edit) has no "Picture N: " text before a vision block.
-                    const std::string label  = conditioner_params.image_labels ? "Picture " + std::to_string(i + 1) + ": " : "";
-                    std::string image_prefix = prompt + img_prompt + label + "<|vision_start|>";
+                    std::string image_prefix = prompt + img_prompt + "<|vision_start|>";
                     std::vector<int> prefix_tokens;
                     if (!tokenizer->encode(image_prefix, prefix_tokens, nullptr)) {
                         return {};
@@ -1143,7 +1142,7 @@ struct LLMEmbedder : public Conditioner {
                     }
                     image_embeds.emplace_back(image_embed_idx, image_embed);
 
-                    img_prompt += label + "<|vision_start|>";
+                    img_prompt += "<|vision_start|>";
                     img_prompt += placeholder;
                     img_prompt += "<|vision_end|>";
                 }
@@ -1714,11 +1713,17 @@ struct Fibo2Conditioner : public LLMEmbedder {
         std::vector<LLM::ImageGrid> grids;
         size_t marker_start = 0;
         for (int i = 0; i < image_count; ++i) {
-            const auto& image = (*p.ref_images)[i];
-            int factor        = llm->config.vision.patch_size * llm->config.vision.spatial_merge_size;
-            int height = static_cast<int>(image.shape()[1]), width = static_cast<int>(image.shape()[0]);
-            int h       = std::max(factor, static_cast<int>(std::round(static_cast<double>(height) / factor)) * factor);
-            int w       = std::max(factor, static_cast<int>(std::round(static_cast<double>(width) / factor)) * factor);
+            const auto& image          = (*p.ref_images)[i];
+            constexpr int64_t max_side = 768;
+            const int64_t factor       = llm->config.vision.patch_size * llm->config.vision.spatial_merge_size;
+            const auto longest_side    = std::max(image.shape()[0], image.shape()[1]);
+            auto vision_dim            = [&](int64_t size) {
+                if (longest_side <= max_side)
+                    return sd::align_image_dimension(size, factor);
+                return std::max(factor, size * max_side / longest_side / factor * factor);
+            };
+            const int w = static_cast<int>(vision_dim(image.shape()[0]));
+            const int h = static_cast<int>(vision_dim(image.shape()[1]));
             auto pixels = sd::ops::interpolate(image, {w, h, image.shape()[2], image.shape()[3]}, sd::ops::InterpolateMode::Bicubic, false, true);
             auto rgb    = sd::Tensor<float>({w, h, 3, 1});
             for (int64_t pixel = 0; pixel < int64_t(w) * h; ++pixel) {

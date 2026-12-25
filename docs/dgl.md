@@ -38,7 +38,7 @@ Run from the repository root so the template can use `models/` and `output/`.
 ```sh
 mkdir -p output
 ./build-dgl/bin/sd-cli -M dgl --script dgl-templates/sd/sd1-5-txt2img.dgl --check
-./build-dgl/bin/sd-cli -M dgl --script dgl-templates/sd/sd1-5-txt2img.dgl --tensor latent output/latent.npy
+./build-dgl/bin/sd-cli -M dgl --script dgl-templates/sd/sd1-5-txt2img.dgl
 ```
 
 To repeat a run, execute the same `.dgl` file again with the same input files.
@@ -48,8 +48,10 @@ loading weights. It does not check model-specific tensor compatibility.
 
 `--tensor NAME FILE.npy` exports a named output, and can be repeated. The result
 summary and tensor names appear in the verbose log (`-v`). `image::save(..., pixels)`
-writes PNG files during execution. Rerunning the script writes to the same paths.
-Paths are relative to the process working directory.
+writes PNG files during execution. Rerunning the script writes to the same
+paths unless they are [numbered](#numbered-output-paths). Paths are relative to
+the process working directory. When `main` returns a dict, DGL mode logs its
+string fields, such as the saved paths of the built-in templates.
 
 DGL mode uses the CLI's log levels and prints logs to stderr. The default level
 is `info` (`[I]`). Use `-v` or `--verbose` for verbose (`[V]`) logs, and
@@ -92,9 +94,9 @@ fn main() {
   are errors. Argument expressions are evaluated left to right as written at the
   call site. A `return` statement, when present, must be last. A function may
   finish without a return value, or use bare `return;` to finish explicitly.
-- Call functions such as `image::save(...)` directly as statements. Saving
-  functions return `void`; using them in assignments, arguments, containers
-  or returned expressions is a compile-time error.
+- Call functions such as `image::save(...)` directly as statements, or bind
+  their result. Saving functions return the path they wrote; see
+  [numbered output paths](#numbered-output-paths).
 - Strings use JSON escaping. Comments start with `#` or `//`, on their own line
   or after code. Use `# version: ...` to declare the script version.
   Semicolons are optional. Lists use `[a, b]`. A dictionary (`dict`) groups
@@ -113,7 +115,8 @@ fn main() {
 - `fold(items, initial, process = function, other_parameter = value)` passes
   the previous result and the current item as the first two parameters. The
   function must return the same type and fields as `initial`. An empty typed
-  list returns `initial`.
+  list returns `initial`. `map` and `fold` also accept an empty `[]` literal,
+  such as an empty `var` list; the callback is still checked for its result type.
 - `items[index]` selects a list element; `items[start:end]` selects a list slice.
   `tensor::to_list(tensor::arange(seed, seed + count))` supplies consecutive
   integer seeds to `map`. The range end is exclusive.
@@ -245,7 +248,8 @@ A `# model-source:` comment in the script header records a model file's local
 double-quoted strings with DGL escapes and separate fields with commas. The
 optional `sha256` field is an unquoted 64-digit hexadecimal SHA-256 digest.
 
-Declarations with a digest can be used for automatic downloads. See the
+Declarations with a digest can be downloaded automatically or from the
+download button in the server's DGL editor. See the
 [SD 1.5 example](../dgl-templates/sd/sd1-5-txt2img.dgl),
 [CLI usage](../examples/cli/README.md#automatic-dgl-model-downloads), and
 [server setup](../examples/server/README.md#dgl-model-downloads).
@@ -369,7 +373,16 @@ use `items[-count:]`. This clips to the whole list when `count` exceeds its leng
 Use `items[:0]` for an empty slice. Empty `map` results retain the callback's
 inferred return type for that call, such as `list<int>` or `list<tensor>`.
 `list::replace` remains the functional update operation; `map` and `fold`
-continue to iterate lists only.
+continue to iterate lists only. `list::concat(first, second)` joins two lists
+with the same element type; integer and floating-point lists join as numbers.
+Dictionaries in the result expose only the fields both lists share, while each
+item keeps all of its own fields. Choose optional items with a conditional and
+an empty slice, then concatenate:
+
+```dgl
+audio_blocks = if use_audio { [{kind = "audio", audio = 0}] } else { [{kind = "audio", audio = 0}][:0] }
+blocks = list::concat([{kind = "image", video = 0}], audio_blocks)
+```
 
 Axes follow DGL shape order: axis 0 is the lowest, contiguous dimension.
 Integer indices remove their axis; slices keep it. Omitted trailing axes are
@@ -556,15 +569,16 @@ a separate file. `path` selects the main text encoder weights; use `clip_l_path`
 Component loaders accept `backend`, `params_backend`,
 `wtype`, `tensor_type_rules`, `split_mode`, `attn_type` and `conv_direct_mode`.
 Pass one setting per loader parameter. `attn_type` accepts `"auto"`, `"flash"`,
-`"sage"`, `"int8"` (alias `"i8"`), `"sol"`, or `"off"`. `"sage"` and `"int8"`
+`"sage"`, `"int8"` (alias `"i8"`), `"sol"`, `"spark"`, or `"off"`. `"sage"` and `"int8"`
 select CUDA quantized attention in DiT and AnimateDiff models. `"sol"` selects
 [Sol-Attn](guides/backend.md#attention-type---attn-type) for compatible diffusion
-layers and falls back to flash attention elsewhere. Other
+layers. `"spark"` selects [Spark-Attn](guides/performance.md#spark-attn).
+Both fall back to flash attention elsewhere. Other
 component loaders use their fallback attention mode. `conv_direct_mode` accepts
 `"auto"`, `"on"` or `"off"`. The former `flash_attn_mode` (`"auto"`, `"on"`, `"off"`)
 and `sage_attn` parameters remain as aliases; they are used when `attn_type` is
 `"auto"`, and each one that conflicts with a non-auto `attn_type` is an error;
-`flash_attn_mode = "on"` agrees with `"sage"`, `"int8"`, and `"sol"`. Alongside
+`flash_attn_mode = "on"` agrees with `"sage"`, `"int8"`, `"sol"`, and `"spark"`. Alongside
 these settings, `flash_attn_mode` selects attention for non-diffusion components.
 These options apply only to the model returned by that loader. For example:
 
@@ -618,6 +632,21 @@ draft = apply_lora(base, style, weight = 0.8, mode = "merge")
 refine = apply_lora(draft, detail, weight = 0.4)
 ```
 
+For a list of adapters, such as one chosen in a script form, `load_loras`
+loads every path in a list and `apply_loras` applies them in order with one
+weight per adapter. Pass `var` lists or list literals; an empty list returns
+the model unchanged.
+
+```dgl
+loras = load_loras(lora_paths)
+model = apply_loras(base_model, loras, weights = lora_strengths)
+text = apply_loras(base_text, loras, weights = lora_strengths, require_match = false)
+```
+
+A LoRA with no parameters for the model is an error. Pass
+`require_match = false` to skip such LoRAs instead, as for a text encoder that
+many UNet LoRAs leave untouched.
+
 The optional `mode` applies to the entire returned combination. Omitting it
 inherits the input model's mode. The same adapter handle can be used on any
 weighted model when the adapter contains matching parameters for that model.
@@ -630,10 +659,10 @@ while they remain resident. Persistent contexts retain idle buffers subject
 to RAM and VRAM pressure. Run-once contexts can release shared buffers after
 their last use.
 In both persistent and run-once contexts, `auto` selects `merge` for
-unquantized weights on the compute backend without row splitting. It selects
-`forward` for quantized formats (including
-[INT8 tensorwise weights](guides/int8_convrot.md)), offloaded weights, or
-row-split weights.
+unquantized weights on the compute backend or in CPU RAM (including
+`--offload-to-cpu`). It selects `forward` for quantized formats (including
+[INT8 tensorwise weights](guides/int8_convrot.md)), disk offload, weights stored
+on a different GPU, or row splitting.
 
 The deprecated names `immediately` (use `merge`) and `at_runtime` (use
 `forward`) are still accepted and will be removed in a future release.
@@ -1127,7 +1156,35 @@ supported by stb_image. Builds with `SD_WEBP=ON` also read WebP images.
 Grayscale with alpha is decoded as RGBA. Set `channels` to 1, 3 or 4 to
 request an output layout. `strict_channels=true` rejects a source with fewer
 channels than explicitly requested. `image::save(path, image)` selects PNG,
-JPEG or WebP from the filename extension.
+JPEG or WebP from the filename extension. In `image::save` and `image::encode`,
+`quality` applies to JPEG and WebP; WebP at `quality=100` is encoded losslessly.
+
+#### Numbered output paths
+
+`image::save`, `video::save`, `audio::save`, `tensor::save` and `media::save`
+return the path they wrote. A file name can contain one `%d` or `%0Nd`
+specifier, where `N` is 1 to 99. Each save then writes the next number after
+the largest matching file in that directory, starting at 0. Use `%%` for a
+literal percent sign when the name contains a specifier. Paths without a
+specifier are written unchanged.
+
+```dgl
+# version: 0.0.0
+var {
+    output_path = "output/crop_%05d.png"
+}
+
+fn main() {
+    pixels = image::load("input.png")
+    saved_path = image::save(output_path, pixels)
+    return {output_path = saved_path}
+}
+```
+
+The first run writes `output/crop_00000.png` and the next writes
+`output/crop_00001.png`. Return the saved path to let tools such as the server
+Web UI locate the file. DGL cannot rebind `output_path` to the result, so return
+it under the variable's name instead.
 
 ```dgl
 # version: 0.0.0
@@ -1193,11 +1250,8 @@ and the extension against the MIME type. Image and video output embeds the
 current program when the context's `embed_metadata` option is enabled. Supply
 `metadata` explicitly when encoding output from another DGL run.
 
-`media::read_metadata(path, format="text", raw=false, brief=false, structural=false)`
-returns a text report or a JSON string when `format="json"`. It follows the
-context's file read policy and works without a model. See
-[generation metadata](guides/generation_metadata.md) for file metadata and
-WebUI infotext.
+See [generation metadata](guides/generation_metadata.md) for reading file
+metadata and WebUI infotext.
 
 ### FFmpeg fallback
 
@@ -1571,7 +1625,7 @@ fn main() {
   The SeFi solver uses Euler and accepts repeated sigma values in either
   schedule. It shares mask, finish, cache and callback handling with `sample`.
   Slice out texture channels `[16, 144)` before converting them for the VAE.
-- [AnimateDiff](../dgl-templates/animatediff/animatediff-realisticvision-v6-txt2video-cpu-offload.dgl) loads a motion module with
+- [AnimateDiff](../dgl-templates/animatediff/animatediff-realisticvision-v6-txt2video.dgl) loads a motion module with
   `animatediff::load` and attaches it to a compatible SD 1.5 UNet with
   `animatediff::apply`. The frame count comes from the batch axis of the UNet
   latent. [Wan I2V](../dgl-templates/wan/wan2-1-i2v-14b.dgl),
@@ -1801,6 +1855,7 @@ argument for each selected module.
 | `auto_fit` | `--auto-fit on\|off` | On |
 | `batched_cfg` | `--batched-cfg on\|off` | On |
 | `embed_metadata` | `--disable-image-metadata` to turn off | On |
+| `log_execution_time` | C API only | On |
 | `enable_mmap` | `--mmap` | Off |
 | `eager_load` | `--eager-load` | Off |
 | `disable_prefetch` | `--disable-prefetch` | Off |

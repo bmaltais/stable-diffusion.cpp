@@ -6,6 +6,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -338,6 +339,11 @@ int main(int argc, const char** argv) {
         &models,
     };
 
+    if (has_current_model(runtime) && std::string_view(sd_get_model_version_name(runtime.sd_ctx)) == "Unknown") {
+        LOG_ERROR("Startup model validation failed: %s", sd_get_last_error());
+        return 1;
+    }
+
     try {
         initialize_server_models(runtime);
     } catch (const std::exception& e) {
@@ -346,6 +352,7 @@ int main(int argc, const char** argv) {
     }
 
     std::thread async_worker(async_job_worker, std::ref(runtime));
+    std::thread download_worker(download_job_worker, std::ref(runtime));
 
     SDHttpServer svr(svr_params);
 
@@ -401,8 +408,13 @@ int main(int argc, const char** argv) {
     {
         std::lock_guard<std::mutex> lock(async_job_manager.mutex);
         async_job_manager.stop = true;
+        for (auto& entry : async_job_manager.jobs)
+            if (entry.second->kind == AsyncJobKind::DglDownload)
+                entry.second->cancel_requested.store(true);
     }
     async_job_manager.cv.notify_all();
+    async_job_manager.download_cv.notify_all();
     async_worker.join();
+    download_worker.join();
     return exit_code;
 }

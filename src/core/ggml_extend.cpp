@@ -669,12 +669,19 @@ static ggml_tensor* ggml_ext_cuda_attention(GGMLRunnerContext* runner_ctx,
                                             int64_t N,
                                             float scale,
                                             float kv_scale,
-                                            int64_t sol_exact_prefix) {
-    auto ctx        = runner_ctx->ggml_ctx;
-    const bool int8 = attn_type == SDAttentionType::INT8;
-    const bool sol  = attn_type == SDAttentionType::SOL;
-    if (sol ? (d_head != 128 || L_q != L_k || n_head != n_kv_head || mask != nullptr)
-            : (d_head <= 0 || d_head > (int8 ? 256 : 128))) {
+                                            int64_t sparse_exact_prefix) {
+    auto ctx          = runner_ctx->ggml_ctx;
+    const bool int8   = attn_type == SDAttentionType::INT8;
+    const bool sol    = attn_type == SDAttentionType::SOL;
+    const bool spark  = attn_type == SDAttentionType::SPARK;
+    const bool sparse = sol || spark;
+    // The reblocking and Top-K overhead outweighs the savings on short video sequences.
+    constexpr int64_t spark_min_video_tokens = 8192;
+    if (spark && (sparse_exact_prefix < 0 || L_q - sparse_exact_prefix < spark_min_video_tokens)) {
+        return nullptr;
+    }
+    if (sparse ? (d_head != 128 || L_q != L_k || n_head != n_kv_head || mask != nullptr)
+               : (d_head <= 0 || d_head > (int8 ? 256 : 128))) {
         return nullptr;
     }
     // INT8 attention takes the additive mask with the broadcast used by the default path:
@@ -683,8 +690,8 @@ static ggml_tensor* ggml_ext_cuda_attention(GGMLRunnerContext* runner_ctx,
                              (N * n_head) % mask->ne[2] == 0)) {
         return nullptr;
     }
-    auto supported_type = [sol](const ggml_tensor* t) {
-        return (t->type == GGML_TYPE_F32 || (!sol && t->type == GGML_TYPE_F16)) && t->nb[0] == ggml_type_size(t->type);
+    auto supported_type = [sparse](const ggml_tensor* t) {
+        return (t->type == GGML_TYPE_F32 || (!sparse && t->type == GGML_TYPE_F16)) && t->nb[0] == ggml_type_size(t->type);
     };
     if (!supported_type(q) || !supported_type(k) || !supported_type(v)) {
         return nullptr;
@@ -700,8 +707,15 @@ static ggml_tensor* ggml_ext_cuda_attention(GGMLRunnerContext* runner_ctx,
         k_in = ggml_view_4d(ctx, k, d_head, L_k, n_kv_head, N, k->nb[1], k->nb[2], k->nb[2] * n_kv_head, 0);
         v_in = ggml_view_4d(ctx, v, d_head, L_k, n_kv_head, N, v->nb[2], v->nb[1], v->nb[3], 0);
     }
-    if (sol) {
-        auto out = ggml_ext_sol_attn(runner_ctx, q_in, k_in, v_in, scale, 1.f, sol_exact_prefix);
+    if (sparse) {
+        ggml_tensor* out;
+        if (spark) {
+            const SDSparkAttentionParams params = {scale, 0.2f, sparse_exact_prefix};
+            ggml_tensor* inputs[]               = {q_in, k_in, v_in};
+            out                                 = ggml_ext_op_create(ctx, sd_ggml_spark_attn_op(), inputs, 3, &params);
+        } else {
+            out = ggml_ext_sol_attn(runner_ctx, q_in, k_in, v_in, scale, 1.f, std::max<int64_t>(0, sparse_exact_prefix));
+        }
         return out && ggml_backend_supports_op(runner_ctx->backend, out) ? out : nullptr;
     }
     ggml_tensor* mask_in = nullptr;
@@ -741,7 +755,7 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
                                     SDAttentionType attn_type,
                                     float kv_scale,
                                     bool* used_flash_attn,
-                                    int64_t sol_exact_prefix) {
+                                    int64_t sparse_exact_prefix) {
     auto ctx     = runner_ctx->ggml_ctx;
     auto backend = runner_ctx->backend;
     if (runner_ctx->attn_scale > 0.f) {
@@ -778,15 +792,16 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
     // SageAttention only where it beats flash attention (Fugue #382): a head of 64 or 128 and no K/V range
     // scaling, which would cost the copies it saves (Z-Image: 3% slower a step on an RTX 3090).
     const bool sage_pays = attn_type != SDAttentionType::SAGE || ((d_head == 64 || d_head == 128) && kv_scale == 1.0f);
-    if (sage_pays && (attn_type == SDAttentionType::SAGE || attn_type == SDAttentionType::INT8 || attn_type == SDAttentionType::SOL)) {
+    if (sage_pays && (attn_type == SDAttentionType::SAGE || attn_type == SDAttentionType::INT8 ||
+                      attn_type == SDAttentionType::SOL || attn_type == SDAttentionType::SPARK)) {
         auto out = ggml_ext_cuda_attention(runner_ctx, q, k, v, mask, skip_reshape, attn_type,
-                                           n_head, n_kv_head, d_head, L_q, L_k, N, scale, kv_scale, sol_exact_prefix);
+                                           n_head, n_kv_head, d_head, L_q, L_k, N, scale, kv_scale, sparse_exact_prefix);
         if (out != nullptr) {
             return ggml_reshape_3d(ctx, out, d_head * n_head, L_q, N);  // [N, L_q, C]
         }
     }
 #else
-    (void)sol_exact_prefix;
+    (void)sparse_exact_prefix;
 #endif
 
     if (!skip_reshape) {

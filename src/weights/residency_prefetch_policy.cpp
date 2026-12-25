@@ -2,10 +2,13 @@
 
 #include <algorithm>
 #include <map>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 
+
 #include "core/ggml_extend_backend.h"
+
 #include "core/util.h"
 #include "ggml-alloc.h"
 
@@ -16,6 +19,11 @@ namespace sd::weights {
     static bool file_prefetch_can_bind_compute(const TensorState& state) {
         return state.param_source() == ParamSource::ModelFile ||
                state.residency_mode == ResidencyMode::Disk;
+    }
+
+    static size_t file_prefetch_bytes(const TensorState& state) {
+        const auto type = ggml_backend_cpu_buffer_type();
+        return GGML_PAD(ggml_backend_buft_get_alloc_size(type, state.tensor), ggml_backend_buft_get_alignment(type));
     }
 
     // ZIP entries can expand beyond a tensor's raw size, so they use the normal reader.
@@ -58,23 +66,18 @@ namespace sd::weights {
         return host ? PrefetchPublication::HostStorage : PrefetchPublication::DeviceStorage;
     }
 
-    PrefetchPlan Residency::plan_prefetch(
-        const std::vector<ggml_tensor*>& tensors) const {
-        std::vector<TensorState*> states;
-        if (!resolve(tensors, states))
-            return {};
-
-        const auto cpu_type            = ggml_backend_cpu_buffer_type();
+    std::vector<PrefetchCandidate> Residency::prefetch_candidates(
+        const std::vector<TensorState*>& states, bool files_only, bool model) const {
         ggml_backend_t compute_backend = nullptr;
         bool async                     = false;
         bool async_file_upload         = false;
         std::vector<PrefetchCandidate> candidates;
         const std::unordered_set<TensorState*> requested(states.begin(), states.end());
         for (auto* state : states) {
-            if (!state || !state->tensor || state->tensor->view_src || state->sources.empty() ||
+            if (!state || (files_only && state->loaded()) || !state->tensor || state->tensor->view_src || state->sources.empty() ||
                 should_ignore(*state) || compute_params_resident(*state) || state->pin_count() ||
                 state->usage_op == GGML_OP_CUSTOM || split_buffer_type_for(*state) || prefetcher_.contains(state) ||
-                !state->compute_backend || sd_backend_is_cpu(state->compute_backend))
+                !state->compute_backend || (!model && sd_backend_is_cpu(state->compute_backend)))
                 continue;
             if (!compute_backend) {
                 compute_backend   = state->compute_backend;
@@ -98,7 +101,7 @@ namespace sd::weights {
             const bool cached   = reusable_lora_weight(*state) &&
                                   (!pair || (requested.count(state->lora_int8_partner) && !partner->staged() &&
                                              !partner->pin_count() && !prefetcher_.contains(partner)));
-            if (async && (cached || (!pair && state->loaded() && state->compute_backend != state->params_backend()))) {
+            if (!files_only && async && (cached || (!pair && state->loaded() && state->compute_backend != state->params_backend()))) {
                 PrefetchPlan::Entry entry{state, PrefetchSource::Resident};
                 if (cached)
                     entry.merged = state->cached_lora();
@@ -106,14 +109,32 @@ namespace sd::weights {
             } else if (!cached && !pair && !state->loaded()) {
                 const auto storage = file_publication(*state);
                 const bool can_adopt = storage != PrefetchPublication::ReadAheadOnly;
-                const size_t bytes   = GGML_PAD(ggml_backend_buft_get_alloc_size(cpu_type, state->tensor),
-                                                ggml_backend_buft_get_alignment(cpu_type));
+                const size_t bytes   = file_prefetch_bytes(*state);
                 const int threads = std::clamp(state->resource->n_threads_, 1, 4);
-                PrefetchPlan::Entry entry{state, PrefetchSource::File, async_file_upload && can_adopt, storage};
+                PrefetchPlan::Entry entry{state, PrefetchSource::File, !model && async_file_upload && can_adopt, storage};
                 entry.read.threads = threads;
+                if (model) {
+                    if (!state->metadata_validated && !validate_tensor(*state))
+                        continue;
+                    entry.read.target = read_target(*state, nullptr);
+                    if (storage == PrefetchPublication::HostStorage)
+                        entry.host_type = params_buffer_type_for(*state);
+                }
                 candidates.push_back({std::move(entry), bytes, file_prefetch_scratch(*state), std::max<size_t>(1, state->sources.size())});
             }
         }
+        return candidates;
+    }
+
+    PrefetchPlan Residency::plan_prefetch(
+        const std::vector<ggml_tensor*>& tensors, bool files_only) const {
+        std::vector<TensorState*> states;
+        if (!resolve(tensors, states))
+            return {};
+        const auto candidates = prefetch_candidates(states, files_only, false);
+        if (candidates.empty())
+            return {};
+        const auto compute_backend = candidates.front().entry.state->compute_backend;
         // Sampling host memory costs more than the rest of a plan whose weights are all resident.
         size_t file_budget = 0;
         if (std::any_of(candidates.begin(), candidates.end(), [](const auto& candidate) {
@@ -123,7 +144,8 @@ namespace sd::weights {
             file_budget = std::min(file_budget, MAX_WEIGHT_BLOCK_BYTES);
         else
             file_budget = 0;
-        auto info = plan_prefetch_batch(candidates, file_budget);
+        auto info = plan_prefetch_batch(candidates, file_budget,
+                                        sd_backend_uses_host_registration(compute_backend) ? HOST_WEIGHT_BLOCK_BYTES : SIZE_MAX);
         for (auto& entry : info.entries) {
             if (entry.source != PrefetchSource::File)
                 continue;
@@ -149,6 +171,43 @@ namespace sd::weights {
         return info;
     }
 
+    void Residency::set_model_prefetch(size_t current, uint64_t resource, size_t phase, bool decode) {
+        prefetcher_.advance_model_phase(current, phase, resource);
+        prefetch_target_ = {resource, phase, decode};
+    }
+
+    void Residency::prefetch_next_model() {
+        const auto& target = prefetch_target_;
+        if (!target.resource || prefetcher_.planned(target.phase, target.resource))
+            return;
+        try {
+            size_t available = 0;
+            if (!fits_host_capacity(0, true, 0, available) || available == SIZE_MAX || !available)
+                return;
+            std::vector<TensorState*> candidates;
+            for (const auto& item : store_.tensor_states()) {
+                auto* state = item.get();
+                if (state->resource->id != target.resource || state->component == ModelComponent::LoRA ||
+                    state->sources.empty() || state->loaded() || state->staged() || can_mmap_storage(*state))
+                    continue;
+                // Decoding does not need the VAE encoder weights.
+                if (target.decode_only && state->component == ModelComponent::VAE && state->name.find("encoder.") != std::string::npos)
+                    continue;
+                candidates.push_back(state);
+            }
+            std::sort(candidates.begin(), candidates.end(), [](const auto* a, const auto* b) {
+                const auto& x = a->sources.front();
+                const auto& y = b->sources.front();
+                return std::tie(a->source_file, x.file_index, x.offset) < std::tie(b->source_file, y.file_index, y.offset);
+            });
+            prefetcher_.schedule_model(target.phase, target.resource, available / 2, prefetch_candidates(candidates, true, true));
+        } catch (const std::exception& error) {
+            LOG_DEBUG("model prefetch skipped: %s", error.what());
+        } catch (...) {
+            LOG_DEBUG("model prefetch skipped after an unknown exception");
+        }
+    }
+
     bool Residency::admit_host(size_t bytes, size_t device_commit, const std::vector<TensorState*>* protected_states) {
         if (protected_states)
             return ensure_host_capacity(bytes, *protected_states, bytes != 0, device_commit, HostCapacityPolicy::Optional);
@@ -156,17 +215,11 @@ namespace sd::weights {
         return fits_host_capacity(bytes, true, device_commit, available);
     }
 
-    bool Residency::admit_device(const DeviceAdmission& device, PrefetchReclaim reclaim) {
+    bool Residency::admit_device(const DeviceAdmission& device) {
         // A speculative upload only reserves space. First-load placement waits until the segment
         // runs, so a rejected upload leaves the weights' home locations unchanged.
-        if (reclaim == PrefetchReclaim::Weights)
-            return reserve_device_capacity(device.request, device.tensors, device.eviction_order, device.protected_params,
-                                           nullptr) == AllocStatus::Success;
-
-        if (auto* reuse = device.request.prefetch_buffer; reuse && !reuse->buffer)
-            reuse->buffer.reset(sd_backend_try_alloc_buffer_from_cache(reuse->type, reuse->bytes));
-        trim_buffer_pool(device.request, device.tensors);
-        return fits_compute_backend_capacity(device.request, device.tensors, DeviceMemoryCheck::Inspect);
+        return reserve_device_capacity(device.request, device.tensors, device.eviction_order, device.protected_params,
+                                       nullptr) == AllocStatus::Success;
     }
 
     bool Residency::still_current(const TensorState& state, const PrefetchExpectation& expected) const {
@@ -181,7 +234,7 @@ namespace sd::weights {
 
     bool Residency::fits_host_capacity_after_prefetch_reclaim(size_t pending, bool weight_allocation, size_t pending_device_commit, size_t& available) {
         while (!fits_host_capacity(pending, weight_allocation, pending_device_commit, available)) {
-            if (!prefetcher_.reclaim_completed_host())
+            if (!prefetcher_.reclaim_host_without_read_wait())
                 return false;
         }
         return true;
